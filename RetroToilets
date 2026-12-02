@@ -2,7 +2,7 @@ wait(5)
 
 -- ============================================================================
 -- LEGACY _ Game (131703399727686) // SAFE MACRO & REPLAY HUB
--- Features: Safe Direct Wire | Place | Upgrade | Sell | Replay | Skip | PlayAgain
+-- Features: Safe Direct Wire | Place | Upgrade | Sell | Replay | Skip | Stop-Skip | PlayAgain
 -- ============================================================================
 
 if not game:IsLoaded() then
@@ -530,6 +530,7 @@ local State = {
     MatchFinishShownAt = nil,
     LastKnownWave = -1,
     LastKnownTimer = -1,
+    LastBlockedWaveNotified = nil,
     MatchStartClock = os.clock(),
     LastRecordedMatchTime = 0,
     LastActionClock = 0,
@@ -537,6 +538,7 @@ local State = {
     Timers = {
         Vote = 0,
         SkipWave = 0,
+        SkipSync = 0,
         EndAction = 0,
         EqSync = 0,
     },
@@ -553,6 +555,7 @@ State.TooNearOverlap.CollisionGroup = "Raycasts"
 local ROOT_FOLDER = "LegacyTTD_Macro"
 local MACRO_FOLDER = ROOT_FOLDER .. "/Macros"
 local CONFIG_FILE = ROOT_FOLDER .. "/config.json"
+local SHARED_SKIP_FILE = ROOT_FOLDER .. "/shared_skip_waves.txt"
 
 local DefaultConfig = {
     SelectedMacro = "Default",
@@ -565,6 +568,8 @@ local DefaultConfig = {
     AutoDetectEventDiff = true,
     TargetDifficulty = "Nightmare",
     AutoSkipWaves = true,
+    NoSkipWaves = "",
+    SyncNoSkipMultiAcc = false,
     AutoSkipIntermission = true,
     AutoEndAction = "PlayAgain",
     AutoEndDelay = 1.5,
@@ -590,7 +595,9 @@ local MacroState = {
 }
 
 local F = {}
-local UI = {}
+local UI = {
+    SuppressNoSkipSignal = false,
+}
 
 local Theme = {
     Bg = Color3.fromRGB(14, 16, 23),
@@ -649,6 +656,9 @@ function F.SaveConfig()
         if writefile then
             F.EnsureFolders()
             writefile(CONFIG_FILE, S.HttpService:JSONEncode(Config))
+            if Config.SyncNoSkipMultiAcc then
+                writefile(SHARED_SKIP_FILE, tostring(Config.NoSkipWaves or ""))
+            end
         end
     end)
 end
@@ -663,6 +673,12 @@ function F.LoadConfig()
                         Config[k] = decoded[k]
                     end
                 end
+            end
+        end
+        if Config.SyncNoSkipMultiAcc and isfile and readfile and isfile(SHARED_SKIP_FILE) then
+            local sharedFilter = readfile(SHARED_SKIP_FILE)
+            if type(sharedFilter) == "string" then
+                Config.NoSkipWaves = sharedFilter:match("^%s*(.-)%s*$") or ""
             end
         end
     end)
@@ -1676,8 +1692,37 @@ function F.SellUnits(farmsOnly)
 end
 
 -- ============================================================================
--- 9. MATCH AUTOMATION (VOTE, SKIP WAVE, PLAY AGAIN, ANTI-AFK)
+-- 9. MATCH AUTOMATION (VOTE, SKIP WAVE + FILTER, PLAY AGAIN, ANTI-AFK)
 -- ============================================================================
+function F.IsWaveSkipBlocked(wave, filterStr)
+    if not wave or wave <= 0 then return false end
+    local raw = tostring(filterStr or "")
+    if raw == "" then return false end
+    for token in raw:gmatch("[^,;]+") do
+        local s = token:match("^%s*(.-)%s*$")
+        if s ~= "" then
+            local rStart, rEnd = s:match("^(%d+)%s*%-%s*(%d+)$")
+            if rStart and rEnd then
+                local a, b = tonumber(rStart, 10), tonumber(rEnd, 10)
+                if a and b then
+                    if a > b then a, b = b, a end
+                    if wave >= a and wave <= b then return true end
+                end
+            else
+                local plusWave = s:match("^(%d+)%s*%+$")
+                if plusWave then
+                    local a = tonumber(plusWave, 10)
+                    if a and wave >= a then return true end
+                else
+                    local single = tonumber(s, 10)
+                    if single and wave == single then return true end
+                end
+            end
+        end
+    end
+    return false
+end
+
 function F.GetTargetDifficulty()
     local md = S.ReplicatedStorage:FindFirstChild("MatchData")
     local mapId = md and md:FindFirstChild("MapId") and tostring(md.MapId.Value) or ""
@@ -1725,6 +1770,24 @@ function F.StartAutomationLoops()
     F.SpawnLoop(function()
         while Controller.Running do
             local now = os.clock()
+
+            if Config.SyncNoSkipMultiAcc and isfile and readfile and (now - State.Timers.SkipSync >= 1.0) then
+                State.Timers.SkipSync = now
+                pcall(function()
+                    if isfile(SHARED_SKIP_FILE) then
+                        local diskVal = (readfile(SHARED_SKIP_FILE) or ""):match("^%s*(.-)%s*$") or ""
+                        if diskVal ~= Config.NoSkipWaves and (not UI.NoSkipBox or not UI.NoSkipBox:IsFocused()) then
+                            Config.NoSkipWaves = diskVal
+                            if UI.NoSkipBox then
+                                UI.SuppressNoSkipSignal = true
+                                UI.NoSkipBox.Text = diskVal
+                                UI.SuppressNoSkipSignal = false
+                            end
+                        end
+                    end
+                end)
+            end
+
             local isLobby = S.ReplicatedStorage:FindFirstChild("IsLobby")
             local inMainGame = (not isLobby) or (isLobby.Value == false)
 
@@ -1737,6 +1800,7 @@ function F.StartAutomationLoops()
                     State.MatchEnded = false
                     State.EndActionSentForMatch = false
                     State.MatchFinishShownAt = nil
+                    State.LastBlockedWaveNotified = nil
                     State.MatchStartClock = now
                 end
                 if State.LastKnownWave <= 0 and curWave >= 1 then
@@ -1783,11 +1847,20 @@ function F.StartAutomationLoops()
                     local votingVal = md and md:FindFirstChild("Voting")
                     local skipFolder = md and md:FindFirstChild("VoteSkipPlayers")
                     if canSkip and canSkip.Value == true and (not votingVal or tonumber(votingVal.Value) == 0) then
-                        local want = (curWave == 0 and Config.AutoSkipIntermission) or (curWave > 0 and Config.AutoSkipWaves)
-                        local voted = skipFolder and skipFolder:FindFirstChild(tostring(State.LocalPlayer.UserId))
-                        if want and not voted then
-                            State.Timers.SkipWave = now
-                            F.FireEvent("VoteSkipWave")
+                        local skipBlocked = (curWave > 0) and Config.AutoSkipWaves and F.IsWaveSkipBlocked(curWave, Config.NoSkipWaves)
+                        if skipBlocked then
+                            if State.LastBlockedWaveNotified ~= curWave then
+                                State.LastBlockedWaveNotified = curWave
+                                F.SetStatus(string.format("Skip Paused (Wave %d)", curWave))
+                            end
+                        else
+                            State.LastBlockedWaveNotified = nil
+                            local want = (curWave == 0 and Config.AutoSkipIntermission) or (curWave > 0 and Config.AutoSkipWaves)
+                            local voted = skipFolder and skipFolder:FindFirstChild(tostring(State.LocalPlayer.UserId))
+                            if want and not voted then
+                                State.Timers.SkipWave = now
+                                F.FireEvent("VoteSkipWave")
+                            end
                         end
                     end
                 end
@@ -2306,7 +2379,50 @@ function F.BuildUI()
     addToggle(cardVote, 2, "Auto-Detect Event Difficulty", "AutoDetectEventDiff")
     addCycle(cardVote, 3, "Target Difficulty", "TargetDifficulty", DIFFICULTIES)
     addToggle(cardVote, 4, "Auto-Skip Waves", "AutoSkipWaves")
-    addToggle(cardVote, 5, "Auto-Skip Intermission", "AutoSkipIntermission")
+
+    local noSkipRow = makeRow(cardVote, 5, 26)
+    local noSkipLbl = Instance.new("TextLabel")
+    noSkipLbl.Size = UDim2.new(0.52, 0, 1, 0)
+    noSkipLbl.BackgroundTransparency = 1
+    noSkipLbl.Font = Enum.Font.Gotham
+    noSkipLbl.TextSize = 12
+    noSkipLbl.TextXAlignment = Enum.TextXAlignment.Left
+    noSkipLbl.TextColor3 = Theme.Text
+    noSkipLbl.Text = "Stop Skip Waves"
+    noSkipLbl.Parent = noSkipRow
+
+    local noSkipBox = Instance.new("TextBox")
+    noSkipBox.Size = UDim2.new(0.46, 0, 0, 24)
+    noSkipBox.Position = UDim2.new(0.54, 0, 0.5, -12)
+    noSkipBox.BackgroundColor3 = Theme.Sidebar
+    noSkipBox.Font = Enum.Font.GothamSemibold
+    noSkipBox.TextSize = 11
+    noSkipBox.TextColor3 = Theme.Text
+    noSkipBox.PlaceholderText = "e.g. 5-15, 49+"
+    noSkipBox.ClearTextOnFocus = false
+    noSkipBox.Text = tostring(Config.NoSkipWaves or "")
+    noSkipBox.Parent = noSkipRow
+    makeCorner(noSkipBox, 5)
+    makeStroke(noSkipBox, Theme.Stroke, 1)
+    makePad(noSkipBox, 8, 8, 0, 0)
+    UI.NoSkipBox = noSkipBox
+
+    F.TrackConn(noSkipBox:GetPropertyChangedSignal("Text"):Connect(function()
+        if UI.SuppressNoSkipSignal then return end
+        Config.NoSkipWaves = tostring(noSkipBox.Text or ""):match("^%s*(.-)%s*$") or ""
+        State.LastBlockedWaveNotified = nil
+    end))
+    F.TrackConn(noSkipBox.FocusLost:Connect(function()
+        Config.NoSkipWaves = tostring(noSkipBox.Text or ""):match("^%s*(.-)%s*$") or ""
+        UI.SuppressNoSkipSignal = true
+        noSkipBox.Text = Config.NoSkipWaves
+        UI.SuppressNoSkipSignal = false
+        State.LastBlockedWaveNotified = nil
+        F.SaveConfig()
+    end))
+
+    addToggle(cardVote, 6, "Sync No-Skip (Multi-Acc)", "SyncNoSkipMultiAcc")
+    addToggle(cardVote, 7, "Auto-Skip Intermission", "AutoSkipIntermission")
 
     local cardEnd = makeCard(tabMatch, 2, "End-of-Match & Safety")
     addCycle(cardEnd, 1, "End Action", "AutoEndAction", END_ACTIONS)
@@ -2417,9 +2533,10 @@ function F.StartUIRefreshLoop()
             local md = S.ReplicatedStorage:FindFirstChild("MatchData")
             local mapId = (md and md:FindFirstChild("MapId") and tostring(md.MapId.Value)) or "Lobby"
             local wave, mTime = F.GetMatchWaveAndTime()
+            local skipTag = (wave > 0 and Config.AutoSkipWaves and F.IsWaveSkipBlocked(wave, Config.NoSkipWaves)) and " [NO-SKIP]" or ""
             if UI.StatusLabel then
-                UI.StatusLabel.Text = string.format("%s | %s | W%d %.0fs | $%d | %s",
-                    State.BridgeStatusText, mapId, wave, mTime, F.GetMoney(), MacroState.StatusText)
+                UI.StatusLabel.Text = string.format("%s | %s | W%d%s %.0fs | $%d | %s",
+                    State.BridgeStatusText, mapId, wave, skipTag, mTime, F.GetMoney(), MacroState.StatusText)
             end
             if UI.MacroActionBtns then
                 local recB, playB = UI.MacroActionBtns.Rec, UI.MacroActionBtns.Play
