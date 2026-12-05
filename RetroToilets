@@ -4,10 +4,6 @@ if not game:IsLoaded() then
     game.Loaded:Wait()
 end
 
-if workspace.DistributedGameTime < 5 then
-    task.wait(2.5)
-end
-
 local S = {
     Players = game:GetService("Players"),
     ReplicatedStorage = game:GetService("ReplicatedStorage"),
@@ -21,12 +17,9 @@ local S = {
     CoreGui = game:GetService("CoreGui"),
 }
 
-local ENV = (type(getgenv) == "function" and getgenv()) or _G
-if ENV.LegacyTDMacroHub and type(ENV.LegacyTDMacroHub.Unload) == "function" then
+local ENV = (getgenv and getgenv()) or _G
+if ENV.LegacyTDMacroHub then
     pcall(function() ENV.LegacyTDMacroHub:Unload() end)
-end
-if ENV.RetroToiletsLobbyHub and type(ENV.RetroToiletsLobbyHub.Unload) == "function" then
-    pcall(function() ENV.RetroToiletsLobbyHub:Unload() end)
 end
 
 local Controller = {
@@ -38,7 +31,7 @@ local Controller = {
 ENV.LegacyTDMacroHub = Controller
 
 -- ============================================================================
--- 1. EMBEDDED HASH (REPAIRED PRIME SIEVE - ZERO FREEZE)
+-- 1. FIXED EMBEDDED HASH (REPAIRED PRIME SIEVE - ZERO FREEZE)
 -- ============================================================================
 local Hash = (function()
     local bit32_band, bit32_bxor = bit32.band, bit32.bxor
@@ -495,13 +488,12 @@ local Hash = (function()
 end)()
 
 -- ============================================================================
--- 2. STATE, CONFIG & CONSTANTS
+-- 2. STATE, CONFIG & DATA MODULES
 -- ============================================================================
 local ROTATIONS = { 0, -45, -90, -135, 180, 135, 90, 45 }
 local DIFFICULTIES = { "Easy", "Medium", "Hard", "Nightmare", "Endless", "Halloween", "Thanksgiving" }
 local TIMING_MODES = { "From Macro", "Full", "Only Sell", "Cash Only" }
 local END_ACTIONS = { "PlayAgain", "Lobby", "None" }
-local RARITY_KEYS = { "Basic", "Uncommon", "Rare", "Epic", "Legendary" }
 
 local CHAR_PARTS = {
     "Head", "UpperTorso", "LowerTorso", "LeftFoot", "LeftLowerLeg", "LeftUpperLeg",
@@ -510,12 +502,8 @@ local CHAR_PARTS = {
     "HumanoidRootPart", "Left Arm", "Left Leg", "Right Arm", "Right Leg", "Torso"
 }
 
-local BASE_W, BASE_H = 540, 350
-local MIN_W, MIN_H = 260, 38
-
 local State = {
     LocalPlayer = S.Players.LocalPlayer or S.Players.PlayerAdded:Wait(),
-    CurrentCharacter = nil,
     TroopDatas = nil,
     TroopsLimitGroups = nil,
     MapDatas = nil,
@@ -542,13 +530,6 @@ local State = {
     LastRecordedMatchTime = 0,
     LastActionClock = 0,
     BridgeStatusText = "Checking...",
-    CurrentCoins = 0,
-    SummonCount = 0,
-    SummonWireReady = false,
-    SummonStatusText = "Idle",
-    SyncText = "Game UI Sync: Waiting",
-    LastSummonSentAt = 0,
-    GameSyncHooks = {},
     Timers = {
         Vote = 0,
         SkipWave = 0,
@@ -559,18 +540,15 @@ local State = {
     GroundRayParams = RaycastParams.new(),
     SnapRayParams = RaycastParams.new(),
     TooNearOverlap = OverlapParams.new(),
+    CurrentCharacter = nil,
+    MacroStepCache = {},
 }
 
-State.CurrentCharacter = State.LocalPlayer.Character
 State.GroundRayParams.FilterType = Enum.RaycastFilterType.Exclude
 State.SnapRayParams.FilterType = Enum.RaycastFilterType.Exclude
 State.TooNearOverlap.FilterType = Enum.RaycastFilterType.Include
 State.TooNearOverlap.CollisionGroup = "Raycasts"
-
-local LoopTimers = {
-    SummonElapsed = 0,
-    SyncElapsed = 0,
-}
+State.CurrentCharacter = State.LocalPlayer.Character
 
 local ROOT_FOLDER = "LegacyTTD_Macro"
 local MACRO_FOLDER = ROOT_FOLDER .. "/Macros"
@@ -594,13 +572,6 @@ local DefaultConfig = {
     AutoEndAction = "PlayAgain",
     AutoEndDelay = 1.5,
     AntiAFK = true,
-    Summon900 = false,
-    Summon100 = false,
-    AutoSellBasic = false,
-    AutoSellUncommon = false,
-    AutoSellRare = false,
-    AutoSellEpic = false,
-    AutoSellLegendary = false,
 }
 
 local Config = table.clone(DefaultConfig)
@@ -622,11 +593,9 @@ local MacroState = {
 }
 
 local F = {}
-local UIH = {}
 local UI = {
     SuppressNoSkipSignal = false,
-    ToggleRefreshers = {},
-    Minimized = false,
+    HighlightedMacro = "",
 }
 
 local Theme = {
@@ -669,30 +638,6 @@ F.TrackConn(State.LocalPlayer.CharacterRemoving:Connect(function()
     State.CurrentCharacter = nil
 end))
 
-function F.GetPlaceMode()
-    local isTrading = S.ReplicatedStorage:FindFirstChild("IsTradingPlaza")
-    if isTrading and isTrading.Value == true then
-        return "TRADING"
-    end
-    local isLobby = S.ReplicatedStorage:FindFirstChild("IsLobby")
-    if isLobby and isLobby:IsA("BoolValue") then
-        return isLobby.Value and "LOBBY" or "MATCH"
-    end
-    if game.PlaceId == 93712201161812 then
-        return "LOBBY"
-    elseif game.PlaceId == 131703399727686 then
-        return "MATCH"
-    end
-    if S.ReplicatedStorage:FindFirstChild("MatchData") or workspace:FindFirstChild("Troops") then
-        return "MATCH"
-    end
-    local pg = State.LocalPlayer and State.LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    if pg and pg:FindFirstChild("Lobby") then
-        return "LOBBY"
-    end
-    return "UNKNOWN"
-end
-
 -- ============================================================================
 -- 3. FILESYSTEM & PERSISTENT CONFIG
 -- ============================================================================
@@ -716,7 +661,19 @@ function F.SaveConfig()
     pcall(function()
         if writefile then
             F.EnsureFolders()
-            writefile(CONFIG_FILE, S.HttpService:JSONEncode(Config))
+            local out = {}
+            if isfile and readfile and isfile(CONFIG_FILE) then
+                local ok, existing = pcall(S.HttpService.JSONDecode, S.HttpService, readfile(CONFIG_FILE))
+                if ok and type(existing) == "table" then
+                    for k, v in pairs(existing) do
+                        out[k] = v
+                    end
+                end
+            end
+            for k, v in pairs(Config) do
+                out[k] = v
+            end
+            writefile(CONFIG_FILE, S.HttpService:JSONEncode(out))
             if Config.SyncNoSkipMultiAcc then
                 writefile(SHARED_SKIP_FILE, tostring(Config.NoSkipWaves or ""))
             end
@@ -748,6 +705,7 @@ F.LoadConfig()
 
 function F.ListMacros()
     local names, seen = {}, {}
+    table.clear(State.MacroStepCache)
     pcall(function()
         if listfiles and isfolder and isfolder(MACRO_FOLDER) then
             for _, path in ipairs(listfiles(MACRO_FOLDER)) do
@@ -757,13 +715,18 @@ function F.ListMacros()
                     if base ~= "" and not seen[base] then
                         seen[base] = true
                         table.insert(names, base)
+                        if isfile and readfile and isfile(path) then
+                            local ok, dec = pcall(S.HttpService.JSONDecode, S.HttpService, readfile(path))
+                            if ok and type(dec) == "table" and type(dec.Steps) == "table" then
+                                State.MacroStepCache[base] = #dec.Steps
+                            end
+                        end
                     end
                 end
             end
         end
     end)
     table.sort(names)
-    if #names == 0 then names[1] = "Default" end
     return names
 end
 
@@ -813,6 +776,8 @@ function F.LoadMacro(name)
     MacroState.PlayUnitMap = {}
     MacroState.StepFailCount = 0
     Config.SelectedMacro = clean
+    UI.HighlightedMacro = clean
+    if UI.MacroNameBox then UI.MacroNameBox.Text = clean end
     F.SaveConfig()
     State.StepsDirty = true
     State.FileListDirty = true
@@ -845,16 +810,11 @@ function F.ClearMacro()
 end
 
 -- ============================================================================
--- 4. GAME DATA & EQUIPPED UNITS (NON-BLOCKING IN LOBBY)
+-- 4. GAME DATA & EQUIPPED UNITS (SAFE UI READER - ZERO getgc)
 -- ============================================================================
-function F.InitGameData(timeoutSec)
-    if State.TroopDatas then return true end
-    local deps = S.ReplicatedStorage:FindFirstChild("FrameworkDependencies")
-    if not deps and timeoutSec and timeoutSec > 0 then
-        deps = S.ReplicatedStorage:WaitForChild("FrameworkDependencies", timeoutSec)
-    end
+function F.InitGameData()
+    local deps = S.ReplicatedStorage:WaitForChild("FrameworkDependencies", 10)
     if not deps then return false end
-
     local dataFolder = deps:FindFirstChild("7747272c")
     if not dataFolder then
         for _, child in ipairs(deps:GetChildren()) do
@@ -882,7 +842,7 @@ end
 
 function F.SyncEquippedTroops()
     if not State.TroopDatas then return end
-    local pg = State.LocalPlayer and State.LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local pg = State.LocalPlayer and State.LocalPlayer:FindFirstChild("PlayerGui")
     local troopsFrame = pg and pg:FindFirstChild("MainFrames")
         and pg.MainFrames:FindFirstChild("TroopsSelector")
         and pg.MainFrames.TroopsSelector:FindFirstChild("Troops")
@@ -922,7 +882,7 @@ function F.IsTroopEquipped(troopId)
 end
 
 -- ============================================================================
--- 5. SAFE DIRECT BRIDGENET2 + HASH WIRE (LOBBY + MATCH)
+-- 5. SAFE DIRECT BRIDGENET2 + HASH WIRE
 -- ============================================================================
 local function letterToNumber(ch)
     local num = tonumber(ch)
@@ -1089,25 +1049,8 @@ function F.InitNetwork()
         end
     end)
 
-    F.BindInboundEvent("1TroopSummoned", function(troopId)
-        State.SummonCount += 1
-        State.SummonStatusText = "Summoned 1x: " .. tostring(troopId or "Unit")
-    end)
-
-    F.BindInboundEvent("10TroopsSummoned", function(troopsList)
-        State.SummonCount += 10
-        local lastOne = (type(troopsList) == "table" and troopsList[#troopsList]) or "10 Units"
-        State.SummonStatusText = "Summoned 10x (Last: " .. tostring(lastOne) .. ")"
-    end)
-
-    if F.GetPlaceMode() == "LOBBY" then
-        local s1, s10 = F.ResolveEventId("Summon1"), F.ResolveEventId("Summon10")
-        State.SummonWireReady = (s1 ~= nil and s10 ~= nil)
-        State.BridgeStatusText = State.SummonWireReady and ("Wire OK (" .. s1 .. "/" .. s10 .. ")") or "Wire Pending"
-    else
-        local testId = F.ResolveEventId("PlaceTroop")
-        State.BridgeStatusText = testId and ("Wire OK (" .. testId .. ")") or "Wire Pending"
-    end
+    local testId = F.ResolveEventId("PlaceTroop")
+    State.BridgeStatusText = testId and ("Wire OK (" .. testId .. ")") or "Wire Pending"
     return true
 end
 
@@ -1435,11 +1378,6 @@ function F.HandleRecordedRemoval(model)
 end
 
 function F.StartRecording()
-    if F.GetPlaceMode() ~= "MATCH" then
-        F.SetStatus("Enter Match to record")
-        return
-    end
-    F.InitGameData(3)
     if MacroState.IsPlaying then F.StopPlayback() end
     F.ClearRecordConnections()
     MacroState.IsRecording = true
@@ -1680,11 +1618,6 @@ function F.StartPlayback()
         F.SetStatus("No macro steps")
         return false
     end
-    if F.GetPlaceMode() ~= "MATCH" then
-        F.SetStatus("In Lobby (Ready for Match)")
-        return false
-    end
-    F.InitGameData(5)
     if MacroState.IsRecording then F.StopRecording() end
     if MacroState.IsPlaying then return true end
 
@@ -1698,7 +1631,8 @@ function F.StartPlayback()
 
     F.SpawnLoop(function()
         while Controller.Running and MacroState.IsPlaying do
-            if F.GetPlaceMode() ~= "MATCH" then
+            local isLobby = S.ReplicatedStorage:FindFirstChild("IsLobby")
+            if isLobby and isLobby.Value == true then
                 F.SetStatus("In Lobby")
                 task.wait(0.5)
                 continue
@@ -1743,11 +1677,6 @@ function F.StopPlayback()
 end
 
 function F.UpgradeAllUnits(maxOut)
-    if F.GetPlaceMode() ~= "MATCH" then
-        F.SetStatus("Match only")
-        return
-    end
-    F.InitGameData(3)
     F.SpawnLoop(function()
         for _, m in ipairs(F.GetOwnedTroopModels()) do
             if not Controller.Running then break end
@@ -1772,11 +1701,6 @@ function F.UpgradeAllUnits(maxOut)
 end
 
 function F.SellUnits(farmsOnly)
-    if F.GetPlaceMode() ~= "MATCH" then
-        F.SetStatus("Match only")
-        return
-    end
-    F.InitGameData(3)
     F.SpawnLoop(function()
         for _, m in ipairs(F.GetOwnedTroopModels()) do
             if not Controller.Running then break end
@@ -1793,181 +1717,7 @@ function F.SellUnits(farmsOnly)
 end
 
 -- ============================================================================
--- 9. LOBBY AUTO SUMMON & AUTO SELL ENGINE
--- ============================================================================
-function F.ReadCoins()
-    local ls = State.LocalPlayer and State.LocalPlayer:FindFirstChild("leaderstats")
-    local coinsVal = ls and ls:FindFirstChild("Coins")
-    if coinsVal and (coinsVal:IsA("IntValue") or coinsVal:IsA("NumberValue")) then
-        return tonumber(coinsVal.Value) or 0
-    end
-
-    local pg = State.LocalPlayer and State.LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    local lobby = pg and pg:FindFirstChild("Lobby")
-    local currFrame = lobby and lobby:FindFirstChild("CurrenciesFrame")
-    local coinAmount = currFrame and currFrame:FindFirstChild("CoinAmount")
-    local currLayout = coinAmount and coinAmount:FindFirstChild("CurrencyLayout")
-    local amountLbl = currLayout and currLayout:FindFirstChild("AmountLabel")
-    if amountLbl and amountLbl:IsA("TextLabel") then
-        local cleaned = string.gsub(amountLbl.Text, "[,%s]", "")
-        local parsed = tonumber(cleaned)
-        if parsed then
-            return parsed
-        end
-    end
-    return 0
-end
-
-local function isInGameToggleOn(btn)
-    if not (btn and btn:IsA("GuiObject")) then return false end
-    if btn:IsA("TextButton") or btn:IsA("TextLabel") then
-        local upper = string.upper(btn.Text)
-        if upper == "ON" then return true
-        elseif upper == "OFF" then return false end
-    end
-    local bg = btn.BackgroundColor3
-    return bg.G > (bg.R + 0.15) and bg.G > (bg.B + 0.15)
-end
-
-function F.BindGameAutoSellUI()
-    local pg = State.LocalPlayer and State.LocalPlayer:FindFirstChildOfClass("PlayerGui")
-    local lobby = pg and pg:FindFirstChild("Lobby")
-    local summonShop = lobby and lobby:FindFirstChild("SummonShopFrame")
-    local autoSellFolder = summonShop and summonShop:FindFirstChild("AutoSell")
-
-    local activeCount = 0
-    for _, rarityKey in ipairs(RARITY_KEYS) do
-        if Config["AutoSell" .. rarityKey] == true then
-            activeCount += 1
-        end
-    end
-
-    if not autoSellFolder then
-        State.SyncText = string.format("Game UI Sync: %d/5 (Config)", activeCount)
-        return false
-    end
-
-    activeCount = 0
-    for _, rarityKey in ipairs(RARITY_KEYS) do
-        local cfgKey = "AutoSell" .. rarityKey
-        local existingBtn = State.GameSyncHooks[rarityKey]
-        if existingBtn and not existingBtn.Parent then
-            State.GameSyncHooks[rarityKey] = nil
-            existingBtn = nil
-        end
-
-        local rowFrame = autoSellFolder:FindFirstChild(rarityKey)
-        local btn = rowFrame and rowFrame:FindFirstChild("OnAndOff")
-        if btn and not existingBtn then
-            if isInGameToggleOn(btn) then
-                Config[cfgKey] = true
-                if UI.ToggleRefreshers[cfgKey] then UI.ToggleRefreshers[cfgKey]() end
-            end
-            State.GameSyncHooks[rarityKey] = btn
-            F.TrackConn(btn:GetPropertyChangedSignal("Text"):Connect(function()
-                if not Controller.Running then return end
-                Config[cfgKey] = isInGameToggleOn(btn)
-                F.SaveConfig()
-                if UI.ToggleRefreshers[cfgKey] then UI.ToggleRefreshers[cfgKey]() end
-            end))
-            F.TrackConn(btn:GetPropertyChangedSignal("BackgroundColor3"):Connect(function()
-                if not Controller.Running then return end
-                Config[cfgKey] = isInGameToggleOn(btn)
-                F.SaveConfig()
-                if UI.ToggleRefreshers[cfgKey] then UI.ToggleRefreshers[cfgKey]() end
-            end))
-        end
-
-        if Config[cfgKey] == true then
-            activeCount += 1
-        end
-    end
-
-    State.SyncText = string.format("Game UI Sync: %d/5 Active", activeCount)
-    return true
-end
-
-function F.DecideSummonAction(coins)
-    local want900 = Config.Summon900 == true
-    local want100 = Config.Summon100 == true
-
-    if not want900 and not want100 then
-        return nil, "Idle"
-    end
-
-    if want900 and want100 then
-        if coins >= 900 then
-            return "Summon10", "Sending 900 Summon (10x)"
-        elseif coins >= 100 then
-            return "Summon1", "Below 900 -> Sending 100 Summon (1x)"
-        else
-            return nil, "Waiting for 100 coins (kept checked)"
-        end
-    elseif want900 then
-        if coins >= 900 then
-            return "Summon10", "Sending 900 Summon (10x)"
-        end
-        return nil, "Waiting for 900 coins (kept checked)"
-    else
-        if coins >= 100 then
-            return "Summon1", "Sending 100 Summon (1x)"
-        end
-        return nil, "Waiting for 100 coins (kept checked)"
-    end
-end
-
-function F.ProcessSummonTick()
-    if not Controller.Running then return end
-    if F.GetPlaceMode() ~= "LOBBY" then
-        State.SummonStatusText = (Config.Summon900 or Config.Summon100) and "Armed (Paused outside Lobby)" or "Idle"
-        return
-    end
-    if not (Config.Summon900 or Config.Summon100) then
-        State.SummonStatusText = "Idle"
-        return
-    end
-
-    if not State.SummonWireReady then
-        local s1 = F.ResolveEventId("Summon1")
-        local s10 = F.ResolveEventId("Summon10")
-        if s1 and s10 then
-            State.SummonWireReady = true
-            State.BridgeStatusText = "Wire OK (" .. s1 .. "/" .. s10 .. ")"
-        else
-            State.SummonStatusText = "Waiting for Summon IDs (kept checked)"
-            return
-        end
-    end
-
-    local eventName, statusMsg = F.DecideSummonAction(State.CurrentCoins)
-    if not eventName then
-        State.SummonStatusText = statusMsg
-        return
-    end
-
-    local now = os.clock()
-    if (now - State.LastSummonSentAt) < 0.75 then
-        return
-    end
-
-    local autoSellPayload = {
-        Basic = Config.AutoSellBasic == true,
-        Uncommon = Config.AutoSellUncommon == true,
-        Rare = Config.AutoSellRare == true,
-        Epic = Config.AutoSellEpic == true,
-        Legendary = Config.AutoSellLegendary == true,
-    }
-
-    State.LastSummonSentAt = now
-    if F.FireEvent(eventName, autoSellPayload) then
-        State.SummonStatusText = statusMsg
-    else
-        State.SummonStatusText = "Refused / Retrying (kept checked)"
-    end
-end
-
--- ============================================================================
--- 10. MATCH AUTOMATION (VOTE, SKIP WAVE + FILTER, PLAY AGAIN, ANTI-AFK)
+-- 9. MATCH AUTOMATION (VOTE, SKIP WAVE + FILTER, PLAY AGAIN, ANTI-AFK)
 -- ============================================================================
 function F.IsWaveSkipBlocked(wave, filterStr)
     if not wave or wave <= 0 then return false end
@@ -2011,7 +1761,7 @@ function F.GetTargetDifficulty()
 end
 
 function F.SafeClickPlayAgainButton()
-    local pg = State.LocalPlayer and State.LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local pg = State.LocalPlayer and State.LocalPlayer:FindFirstChild("PlayerGui")
     local matchGui = pg and pg:FindFirstChild("Match")
     local finishGui = matchGui and matchGui:FindFirstChild("MatchFinish")
     local endOpts = finishGui and finishGui:FindFirstChild("MatchFinishFrame") and finishGui.MatchFinishFrame:FindFirstChild("EndOptions")
@@ -2042,25 +1792,6 @@ function F.StartAutomationLoops()
         end
     end))
 
-    F.TrackConn(S.RunService.Heartbeat:Connect(function(dt)
-        if not Controller.Running then return end
-        LoopTimers.SyncElapsed += dt
-        LoopTimers.SummonElapsed += dt
-
-        if LoopTimers.SyncElapsed >= 0.45 then
-            LoopTimers.SyncElapsed = 0
-            if F.GetPlaceMode() == "LOBBY" then
-                State.CurrentCoins = F.ReadCoins()
-                F.BindGameAutoSellUI()
-            end
-        end
-
-        if LoopTimers.SummonElapsed >= 0.75 then
-            LoopTimers.SummonElapsed = 0
-            F.ProcessSummonTick()
-        end
-    end))
-
     F.SpawnLoop(function()
         while Controller.Running do
             local now = os.clock()
@@ -2082,11 +1813,10 @@ function F.StartAutomationLoops()
                 end)
             end
 
-            if F.GetPlaceMode() == "MATCH" then
-                if not State.TroopDatas then
-                    F.InitGameData(0)
-                end
+            local isLobby = S.ReplicatedStorage:FindFirstChild("IsLobby")
+            local inMainGame = (not isLobby) or (isLobby.Value == false)
 
+            if inMainGame then
                 local md = S.ReplicatedStorage:FindFirstChild("MatchData")
                 local curWave = md and md:FindFirstChild("CurrentWave") and tonumber(md.CurrentWave.Value) or 0
                 local curTimer = md and md:FindFirstChild("MatchTimer") and tonumber(md.MatchTimer.Value) or 0
@@ -2110,7 +1840,7 @@ function F.StartAutomationLoops()
                 State.LastKnownWave = curWave
                 State.LastKnownTimer = curTimer
 
-                local pg = State.LocalPlayer:FindFirstChildOfClass("PlayerGui")
+                local pg = State.LocalPlayer:FindFirstChild("PlayerGui")
                 local finishGui = pg and pg:FindFirstChild("Match") and pg.Match:FindFirstChild("MatchFinish")
                 if finishGui and finishGui:IsA("GuiObject") then
                     if finishGui.Visible then
@@ -2180,21 +1910,23 @@ function F.StartAutomationLoops()
                         end
                     end
                 end
-
-                if now - State.Timers.EqSync >= 4.0 then
-                    State.Timers.EqSync = now
-                    F.SyncEquippedTroops()
-                end
             end
 
+            if now - State.Timers.EqSync >= 4.0 then
+                State.Timers.EqSync = now
+                F.SyncEquippedTroops()
+            end
             task.wait(0.25)
         end
     end)
 end
 
 -- ============================================================================
--- 11. MOBILE-READY & RESPONSIVE UI
+-- 10. COMPACT RESPONSIVE UI & CLEAN UNLOAD
 -- ============================================================================
+local BASE_W, BASE_H = 540, 340
+local MIN_W, MIN_H   = 250, 38
+
 local function makeCorner(parent, r)
     local c = Instance.new("UICorner")
     c.CornerRadius = UDim.new(0, r or 6)
@@ -2207,6 +1939,7 @@ local function makeStroke(parent, col, thick)
     st.Thickness = thick or 1
     st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
     st.Parent = parent
+    return st
 end
 
 local function makePad(parent, l, r, t, b)
@@ -2223,468 +1956,13 @@ local function makeList(parent, pad)
     l.Parent = parent
 end
 
-function UIH.MakeCard(parent, order, titleTxt)
-    local card = Instance.new("Frame")
-    card.LayoutOrder = order
-    card.Size = UDim2.new(1, 0, 0, 0)
-    card.AutomaticSize = Enum.AutomaticSize.Y
-    card.BackgroundColor3 = Theme.Card
-    card.BorderSizePixel = 0
-    card.Parent = parent
-    makeCorner(card, 8)
-    makeStroke(card, Theme.Stroke, 1)
-    makePad(card, 10, 10, 8, 8)
-    makeList(card, 6)
-    if titleTxt then
-        local h = Instance.new("TextLabel")
-        h.LayoutOrder = 0
-        h.Size = UDim2.new(1, 0, 0, 16)
-        h.BackgroundTransparency = 1
-        h.Font = Enum.Font.GothamBold
-        h.TextSize = 12
-        h.TextXAlignment = Enum.TextXAlignment.Left
-        h.TextColor3 = Theme.Accent
-        h.Text = titleTxt
-        h.Parent = card
-    end
-    return card
-end
-
-function UIH.MakeRow(parent, order, h)
-    local r = Instance.new("Frame")
-    r.LayoutOrder = order
-    r.Size = UDim2.new(1, 0, 0, h or 28)
-    r.BackgroundTransparency = 1
-    r.Parent = parent
-    return r
-end
-
-function UIH.AddToggle(parent, order, labelTxt, key)
-    local row = UIH.MakeRow(parent, order, 26)
-    local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(1, -58, 1, 0)
-    lbl.BackgroundTransparency = 1
-    lbl.Font = Enum.Font.Gotham
-    lbl.TextSize = 12
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.TextColor3 = Theme.Text
-    lbl.Text = labelTxt
-    lbl.Parent = row
-
-    local btn = Instance.new("TextButton")
-    btn.Size = UDim2.fromOffset(52, 24)
-    btn.Position = UDim2.new(1, -52, 0.5, -12)
-    btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 11
-    btn.TextColor3 = Theme.Text
-    btn.Parent = row
-    makeCorner(btn, 5)
-
-    local function refresh()
-        local v = Config[key] == true
-        btn.BackgroundColor3 = v and Theme.Green or Theme.Sidebar
-        btn.Text = v and "ON" or "OFF"
-    end
-    refresh()
-    UI.ToggleRefreshers[key] = refresh
-
-    F.TrackConn(btn.Activated:Connect(function()
-        Config[key] = not Config[key]
-        F.SaveConfig()
-        refresh()
-    end))
-end
-
-function UIH.AddCycle(parent, order, labelTxt, key, options, onChange)
-    local row = UIH.MakeRow(parent, order, 28)
-    local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(0.50, 0, 1, 0)
-    lbl.BackgroundTransparency = 1
-    lbl.Font = Enum.Font.Gotham
-    lbl.TextSize = 12
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.TextColor3 = Theme.Text
-    lbl.Text = labelTxt
-    lbl.Parent = row
-
-    local btn = Instance.new("TextButton")
-    btn.Size = UDim2.new(0.48, 0, 0, 26)
-    btn.Position = UDim2.new(0.52, 0, 0.5, -13)
-    btn.BackgroundColor3 = Theme.Sidebar
-    btn.Font = Enum.Font.GothamSemibold
-    btn.TextSize = 11
-    btn.TextColor3 = Theme.Accent
-    btn.Parent = row
-    makeCorner(btn, 5)
-    makeStroke(btn, Theme.Stroke, 1)
-
-    local function refresh() btn.Text = tostring(Config[key]) end
-    refresh()
-
-    F.TrackConn(btn.Activated:Connect(function()
-        local idx = table.find(options, Config[key]) or 0
-        Config[key] = options[(idx % #options) + 1]
-        F.SaveConfig()
-        refresh()
-        if onChange then onChange(Config[key]) end
-    end))
-end
-
-function UIH.AddStepper(parent, order, labelTxt, key, stepVal, minVal, maxVal, fmt)
-    local row = UIH.MakeRow(parent, order, 28)
-    local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.new(0.50, 0, 1, 0)
-    lbl.BackgroundTransparency = 1
-    lbl.Font = Enum.Font.Gotham
-    lbl.TextSize = 12
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.TextColor3 = Theme.Text
-    lbl.Text = labelTxt
-    lbl.Parent = row
-
-    local valLbl = Instance.new("TextLabel")
-    valLbl.Size = UDim2.new(0.24, 0, 0, 24)
-    valLbl.Position = UDim2.new(0.64, 0, 0.5, -12)
-    valLbl.BackgroundColor3 = Theme.Sidebar
-    valLbl.Font = Enum.Font.GothamBold
-    valLbl.TextSize = 11
-    valLbl.TextColor3 = Theme.Text
-    valLbl.Parent = row
-    makeCorner(valLbl, 5)
-    local function refresh() valLbl.Text = string.format(fmt, Config[key]) end
-    refresh()
-
-    local function mk(x, txt, d)
-        local b = Instance.new("TextButton")
-        b.Size = UDim2.new(0.11, 0, 0, 24)
-        b.Position = UDim2.new(x, 0, 0.5, -12)
-        b.BackgroundColor3 = Theme.Sidebar
-        b.Font = Enum.Font.GothamBold
-        b.TextSize = 13
-        b.TextColor3 = Theme.Text
-        b.Text = txt
-        b.Parent = row
-        makeCorner(b, 5)
-        F.TrackConn(b.Activated:Connect(function()
-            Config[key] = math.round(math.clamp(Config[key] + d, minVal, maxVal) * 100) / 100
-            F.SaveConfig()
-            refresh()
-        end))
-    end
-    mk(0.52, "-", -stepVal)
-    mk(0.89, "+", stepVal)
-end
-
-function UIH.AddButtonRow(parent, order, defs)
-    local row = UIH.MakeRow(parent, order, 28)
-    local n = #defs
-    local gap = 0.02
-    local w = (1 - gap * (n - 1)) / n
-    local out = {}
-    for i, d in ipairs(defs) do
-        local b = Instance.new("TextButton")
-        b.Size = UDim2.new(w, 0, 1, 0)
-        b.Position = UDim2.new((i - 1) * (w + gap), 0, 0, 0)
-        b.BackgroundColor3 = d.Color or Theme.Sidebar
-        b.Font = Enum.Font.GothamSemibold
-        b.TextSize = 11
-        b.TextColor3 = Theme.Text
-        b.Text = d.Text
-        b.Parent = row
-        makeCorner(b, 5)
-        makeStroke(b, Theme.Stroke, 1)
-        F.TrackConn(b.Activated:Connect(d.Callback))
-        out[d.Key or i] = b
-    end
-    return out
-end
-
-function F.BuildReplayTab(tabMacro)
-    local cardCtrl = UIH.MakeCard(tabMacro, 1, "Record & Replay")
-    local nameRow = UIH.MakeRow(cardCtrl, 1, 28)
-    local nameBox = Instance.new("TextBox")
-    nameBox.Size = UDim2.new(0.62, 0, 1, 0)
-    nameBox.BackgroundColor3 = Theme.Sidebar
-    nameBox.Font = Enum.Font.GothamSemibold
-    nameBox.TextSize = 11
-    nameBox.TextColor3 = Theme.Text
-    nameBox.PlaceholderText = "Macro Name..."
-    nameBox.ClearTextOnFocus = false
-    nameBox.Text = Config.SelectedMacro
-    nameBox.Parent = nameRow
-    makeCorner(nameBox, 5)
-    makeStroke(nameBox, Theme.Stroke, 1)
-    makePad(nameBox, 8, 8, 0, 0)
-    UI.MacroNameBox = nameBox
-
-    local saveBtn = Instance.new("TextButton")
-    saveBtn.Size = UDim2.new(0.18, 0, 1, 0)
-    saveBtn.Position = UDim2.new(0.64, 0, 0, 0)
-    saveBtn.BackgroundColor3 = Theme.Accent
-    saveBtn.Font = Enum.Font.GothamBold
-    saveBtn.TextSize = 11
-    saveBtn.TextColor3 = Theme.Text
-    saveBtn.Text = "Save"
-    saveBtn.Parent = nameRow
-    makeCorner(saveBtn, 5)
-    F.TrackConn(saveBtn.Activated:Connect(function()
-        nameBox.Text = F.SanitizeName(nameBox.Text)
-        F.SaveMacro(nameBox.Text)
-    end))
-
-    local loadBtn = Instance.new("TextButton")
-    loadBtn.Size = UDim2.new(0.16, 0, 1, 0)
-    loadBtn.Position = UDim2.new(0.84, 0, 0, 0)
-    loadBtn.BackgroundColor3 = Theme.Sidebar
-    loadBtn.Font = Enum.Font.GothamBold
-    loadBtn.TextSize = 11
-    loadBtn.TextColor3 = Theme.Text
-    loadBtn.Text = "Load"
-    loadBtn.Parent = nameRow
-    makeCorner(loadBtn, 5)
-    makeStroke(loadBtn, Theme.Stroke, 1)
-    F.TrackConn(loadBtn.Activated:Connect(function()
-        nameBox.Text = F.SanitizeName(nameBox.Text)
-        F.LoadMacro(nameBox.Text)
-    end))
-
-    UI.MacroActionBtns = UIH.AddButtonRow(cardCtrl, 2, {
-        { Key = "Rec", Text = "Record", Color = Theme.Sidebar, Callback = function()
-            if MacroState.IsRecording then F.StopRecording() else F.StartRecording() end
-        end },
-        { Key = "Play", Text = "Replay", Color = Theme.Sidebar, Callback = function()
-            if MacroState.IsPlaying then F.StopPlayback() else F.StartPlayback() end
-        end },
-        { Key = "Stop", Text = "Stop", Color = Theme.Sidebar, Callback = function()
-            F.StopRecording()
-            F.StopPlayback()
-        end },
-        { Key = "Clear", Text = "Clear", Color = Theme.Sidebar, Callback = function() F.ClearMacro() end },
-    })
-
-    UIH.AddCycle(cardCtrl, 3, "Replay Timing Mode", "PlaybackTimingOverride", TIMING_MODES, function() State.StepsDirty = true end)
-    UIH.AddToggle(cardCtrl, 4, "Auto-Replay On Match Start", "AutoPlayMacro")
-    UIH.AddToggle(cardCtrl, 5, "Safe Pacing", "SafePacing")
-    UIH.AddToggle(cardCtrl, 6, "Record Only Sell Timed", "RecordOnlySellTimed")
-    UIH.AddToggle(cardCtrl, 7, "Wait If Unit Stunned", "WaitIfStunned")
-
-    local cardSteps = UIH.MakeCard(tabMacro, 2, "Macro Steps")
-    local stepHdr = Instance.new("TextLabel")
-    stepHdr.LayoutOrder = 1
-    stepHdr.Size = UDim2.new(1, 0, 0, 16)
-    stepHdr.BackgroundTransparency = 1
-    stepHdr.Font = Enum.Font.Code
-    stepHdr.TextSize = 11
-    stepHdr.TextXAlignment = Enum.TextXAlignment.Left
-    stepHdr.TextColor3 = Theme.SubText
-    stepHdr.Text = "Steps: 0"
-    stepHdr.Parent = cardSteps
-    UI.StepHeaderLabel = stepHdr
-
-    UIH.AddButtonRow(cardSteps, 2, {
-        { Text = "Reset Step 1", Color = Theme.Sidebar, Callback = function()
-            MacroState.CurrentStep = 1
-            MacroState.SoldUnits = {}
-            MacroState.PlayUnitMap = {}
-            State.StepsDirty = true
-            F.SetStatus("Reset to Step 1")
-        end },
-        { Text = "Trim Last", Color = Theme.Sidebar, Callback = function()
-            if #MacroState.Steps > 0 then
-                table.remove(MacroState.Steps)
-                State.StepsDirty = true
-            end
-        end },
-    })
-
-    local stepScroll = Instance.new("ScrollingFrame")
-    stepScroll.LayoutOrder = 3
-    stepScroll.Size = UDim2.new(1, 0, 0, 115)
-    stepScroll.BackgroundColor3 = Theme.Sidebar
-    stepScroll.BorderSizePixel = 0
-    stepScroll.ScrollBarThickness = 6
-    stepScroll.ScrollingDirection = Enum.ScrollingDirection.Y
-    stepScroll.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
-    stepScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    stepScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-    stepScroll.Parent = cardSteps
-    makeCorner(stepScroll, 6)
-    makePad(stepScroll, 6, 8, 4, 4)
-    makeList(stepScroll, 2)
-    UI.StepScroll = stepScroll
-end
-
-function F.BuildMatchTab(tabMatch)
-    local cardVote = UIH.MakeCard(tabMatch, 1, "Voting & Wave Skip")
-    UIH.AddToggle(cardVote, 1, "Auto-Vote Difficulty", "AutoVoteDifficulty")
-    UIH.AddToggle(cardVote, 2, "Auto-Detect Event Difficulty", "AutoDetectEventDiff")
-    UIH.AddCycle(cardVote, 3, "Target Difficulty", "TargetDifficulty", DIFFICULTIES)
-    UIH.AddToggle(cardVote, 4, "Auto-Skip Waves", "AutoSkipWaves")
-
-    local noSkipRow = UIH.MakeRow(cardVote, 5, 28)
-    local noSkipLbl = Instance.new("TextLabel")
-    noSkipLbl.Size = UDim2.new(0.50, 0, 1, 0)
-    noSkipLbl.BackgroundTransparency = 1
-    noSkipLbl.Font = Enum.Font.Gotham
-    noSkipLbl.TextSize = 12
-    noSkipLbl.TextXAlignment = Enum.TextXAlignment.Left
-    noSkipLbl.TextColor3 = Theme.Text
-    noSkipLbl.Text = "Stop Skip Waves"
-    noSkipLbl.Parent = noSkipRow
-
-    local noSkipBox = Instance.new("TextBox")
-    noSkipBox.Size = UDim2.new(0.48, 0, 0, 26)
-    noSkipBox.Position = UDim2.new(0.52, 0, 0.5, -13)
-    noSkipBox.BackgroundColor3 = Theme.Sidebar
-    noSkipBox.Font = Enum.Font.GothamSemibold
-    noSkipBox.TextSize = 11
-    noSkipBox.TextColor3 = Theme.Text
-    noSkipBox.PlaceholderText = "e.g. 5-15, 49+"
-    noSkipBox.ClearTextOnFocus = false
-    noSkipBox.Text = tostring(Config.NoSkipWaves or "")
-    noSkipBox.Parent = noSkipRow
-    makeCorner(noSkipBox, 5)
-    makeStroke(noSkipBox, Theme.Stroke, 1)
-    makePad(noSkipBox, 8, 8, 0, 0)
-    UI.NoSkipBox = noSkipBox
-
-    F.TrackConn(noSkipBox:GetPropertyChangedSignal("Text"):Connect(function()
-        if UI.SuppressNoSkipSignal then return end
-        Config.NoSkipWaves = tostring(noSkipBox.Text or ""):match("^%s*(.-)%s*$") or ""
-        State.LastBlockedWaveNotified = nil
-    end))
-    F.TrackConn(noSkipBox.FocusLost:Connect(function()
-        Config.NoSkipWaves = tostring(noSkipBox.Text or ""):match("^%s*(.-)%s*$") or ""
-        UI.SuppressNoSkipSignal = true
-        noSkipBox.Text = Config.NoSkipWaves
-        UI.SuppressNoSkipSignal = false
-        State.LastBlockedWaveNotified = nil
-        F.SaveConfig()
-    end))
-
-    UIH.AddToggle(cardVote, 6, "Sync No-Skip (Multi-Acc)", "SyncNoSkipMultiAcc")
-    UIH.AddToggle(cardVote, 7, "Auto-Skip Intermission", "AutoSkipIntermission")
-
-    local cardEnd = UIH.MakeCard(tabMatch, 2, "End-of-Match & Safety")
-    UIH.AddCycle(cardEnd, 1, "End Action", "AutoEndAction", END_ACTIONS)
-    UIH.AddStepper(cardEnd, 2, "End Action Delay", "AutoEndDelay", 0.5, 0.0, 10.0, "%.1fs")
-    UIH.AddToggle(cardEnd, 3, "Anti-AFK", "AntiAFK")
-end
-
-function F.BuildSummonTab(tabSummon)
-    local cardStatus = UIH.MakeCard(tabSummon, 1, "Lobby Auto Summon")
-    local coinRow = UIH.MakeRow(cardStatus, 1, 34)
-    local coinLbl = Instance.new("TextLabel")
-    coinLbl.Size = UDim2.new(1, 0, 0, 18)
-    coinLbl.BackgroundTransparency = 1
-    coinLbl.Font = Enum.Font.GothamBold
-    coinLbl.TextSize = 12
-    coinLbl.TextXAlignment = Enum.TextXAlignment.Left
-    coinLbl.TextColor3 = Theme.Text
-    coinLbl.Text = "Coins: 0  |  Summoned: 0"
-    coinLbl.Parent = coinRow
-    UI.CoinLabel = coinLbl
-
-    local progBg = Instance.new("Frame")
-    progBg.Size = UDim2.new(1, 0, 0, 10)
-    progBg.Position = UDim2.fromOffset(0, 22)
-    progBg.BackgroundColor3 = Theme.Sidebar
-    progBg.BorderSizePixel = 0
-    progBg.ClipsDescendants = true
-    progBg.Parent = coinRow
-    makeCorner(progBg, 5)
-
-    local progFill = Instance.new("Frame")
-    progFill.Size = UDim2.new(0, 0, 1, 0)
-    progFill.BackgroundColor3 = Theme.Accent
-    progFill.BorderSizePixel = 0
-    progFill.Parent = progBg
-    makeCorner(progFill, 5)
-    UI.CoinProgressFill = progFill
-
-    UIH.AddToggle(cardStatus, 2, "900 Summon (10x)", "Summon900")
-    UIH.AddToggle(cardStatus, 3, "100 Summon (1x)", "Summon100")
-
-    local ruleLbl = Instance.new("TextLabel")
-    ruleLbl.LayoutOrder = 4
-    ruleLbl.Size = UDim2.new(1, 0, 0, 16)
-    ruleLbl.BackgroundTransparency = 1
-    ruleLbl.Font = Enum.Font.Code
-    ruleLbl.TextSize = 11
-    ruleLbl.TextXAlignment = Enum.TextXAlignment.Left
-    ruleLbl.TextColor3 = Theme.SubText
-    ruleLbl.Text = "Mode: Idle"
-    ruleLbl.Parent = cardStatus
-    UI.SummonRuleLabel = ruleLbl
-
-    local sumStatusLbl = Instance.new("TextLabel")
-    sumStatusLbl.LayoutOrder = 5
-    sumStatusLbl.Size = UDim2.new(1, 0, 0, 16)
-    sumStatusLbl.BackgroundTransparency = 1
-    sumStatusLbl.Font = Enum.Font.Code
-    sumStatusLbl.TextSize = 11
-    sumStatusLbl.TextXAlignment = Enum.TextXAlignment.Left
-    sumStatusLbl.TextColor3 = Theme.Green
-    sumStatusLbl.Text = "Status: Idle"
-    sumStatusLbl.Parent = cardStatus
-    UI.SummonStatusLabel = sumStatusLbl
-
-    local cardSell = UIH.MakeCard(tabSummon, 2, "Auto Sell On Summon")
-    local syncLbl = Instance.new("TextLabel")
-    syncLbl.LayoutOrder = 1
-    syncLbl.Size = UDim2.new(1, 0, 0, 16)
-    syncLbl.BackgroundTransparency = 1
-    syncLbl.Font = Enum.Font.Code
-    syncLbl.TextSize = 11
-    syncLbl.TextXAlignment = Enum.TextXAlignment.Left
-    syncLbl.TextColor3 = Theme.SubText
-    syncLbl.Text = State.SyncText
-    syncLbl.Parent = cardSell
-    UI.SummonSyncLabel = syncLbl
-
-    for idx, rarityKey in ipairs(RARITY_KEYS) do
-        UIH.AddToggle(cardSell, idx + 1, "Sell " .. rarityKey, "AutoSell" .. rarityKey)
-    end
-end
-
-function F.BuildActionsTab(tabActions)
-    local cardQuick = UIH.MakeCard(tabActions, 1, "Owned Units Quick Actions")
-    UIH.AddButtonRow(cardQuick, 1, {
-        { Text = "Upgrade All x1", Color = Theme.Green, Callback = function() F.UpgradeAllUnits(false) end },
-        { Text = "Max All Units", Color = Theme.Accent, Callback = function() F.UpgradeAllUnits(true) end },
-    })
-    UIH.AddButtonRow(cardQuick, 2, {
-        { Text = "Sell Farms", Color = Theme.Amber, Callback = function() F.SellUnits(true) end },
-        { Text = "Sell All Units", Color = Theme.Red, Callback = function() F.SellUnits(false) end },
-    })
-
-    local cardFiles = UIH.MakeCard(tabActions, 2, "Saved Macro Files")
-    UIH.AddButtonRow(cardFiles, 1, {
-        { Text = "Refresh List", Color = Theme.Sidebar, Callback = function() State.FileListDirty = true end },
-        { Text = "Delete File", Color = Theme.Red, Callback = function()
-            if UI.MacroNameBox then F.DeleteMacro(UI.MacroNameBox.Text) end
-        end },
-    })
-
-    local fileScroll = Instance.new("ScrollingFrame")
-    fileScroll.LayoutOrder = 2
-    fileScroll.Size = UDim2.new(1, 0, 0, 115)
-    fileScroll.BackgroundColor3 = Theme.Sidebar
-    fileScroll.BorderSizePixel = 0
-    fileScroll.ScrollBarThickness = 6
-    fileScroll.ScrollingDirection = Enum.ScrollingDirection.Y
-    fileScroll.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
-    fileScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    fileScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-    fileScroll.Parent = cardFiles
-    makeCorner(fileScroll, 6)
-    makePad(fileScroll, 6, 8, 4, 4)
-    makeList(fileScroll, 4)
-    UI.FileScroll = fileScroll
-end
-
 function F.BuildUI()
-    local guiParent = (type(gethui) == "function" and gethui()) or S.CoreGui or State.LocalPlayer:WaitForChild("PlayerGui")
+    local guiParent
+    if type(gethui) == "function" then
+        local ok, gp = pcall(gethui)
+        if ok and gp then guiParent = gp end
+    end
+    guiParent = guiParent or S.CoreGui or State.LocalPlayer:WaitForChild("PlayerGui")
     local old = guiParent:FindFirstChild("LegacyTTDMacroHub")
     if old then old:Destroy() end
 
@@ -2697,7 +1975,7 @@ function F.BuildUI()
 
     local main = Instance.new("Frame")
     main.Size = UDim2.fromOffset(BASE_W, BASE_H)
-    main.Position = UDim2.fromOffset(20, 20)
+    main.Position = UDim2.fromOffset(20, 70)
     main.BackgroundColor3 = Theme.Bg
     main.BorderSizePixel = 0
     main.Active = true
@@ -2705,12 +1983,10 @@ function F.BuildUI()
     main.Parent = sg
     makeCorner(main, 10)
     makeStroke(main, Theme.Stroke, 1.2)
-    UI.MainFrame = main
 
     local uiScale = Instance.new("UIScale")
     uiScale.Scale = 1
     uiScale.Parent = main
-    UI.UIScale = uiScale
 
     local top = Instance.new("Frame")
     top.Size = UDim2.new(1, 0, 0, 38)
@@ -2759,7 +2035,6 @@ function F.BuildUI()
     statusLbl.Parent = statusBar
     UI.StatusLabel = statusLbl
 
-    -- Transparent side edge drag handles (fixes edge-dragging on PC & Mobile without blocking scroll)
     local leftEdge = Instance.new("Frame")
     leftEdge.Size = UDim2.new(0, 10, 1, -64)
     leftEdge.Position = UDim2.fromOffset(0, 38)
@@ -2776,35 +2051,36 @@ function F.BuildUI()
     rightEdge.ZIndex = 10
     rightEdge.Parent = main
 
-    local function getContainerSize()
-        if sg.AbsoluteSize.X >= 10 and sg.AbsoluteSize.Y >= 10 then
-            return sg.AbsoluteSize
-        end
+    local minimized = false
+
+    local function getLayoutBounds()
         local cam = workspace.CurrentCamera
         local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
-        local insetTop = S.GuiService:GetGuiInset().Y
-        return Vector2.new(vp.X, math.max(180, vp.Y - insetTop))
+        local cSize = (sg.AbsoluteSize.X >= 10 and sg.AbsoluteSize.Y >= 10) and sg.AbsoluteSize or vp
+        local topInset = S.GuiService:GetGuiInset().Y
+        local minY = math.max(6, topInset - sg.AbsolutePosition.Y + 6)
+        return cSize, minY
     end
 
     local function clampPosition(rawX, rawY)
-        local cSize = getContainerSize()
-        local w = (UI.Minimized and MIN_W or BASE_W) * uiScale.Scale
-        local h = (UI.Minimized and MIN_H or BASE_H) * uiScale.Scale
-        local maxX = math.max(4, cSize.X - w - 4)
-        local maxY = math.max(4, cSize.Y - h - 4)
-        return math.clamp(rawX, 4, maxX), math.clamp(rawY, 4, maxY)
+        local cSize, minY = getLayoutBounds()
+        local w = (minimized and MIN_W or BASE_W) * uiScale.Scale
+        local h = (minimized and MIN_H or BASE_H) * uiScale.Scale
+        local maxX = math.max(6, cSize.X - w - 6)
+        local maxY = math.max(minY, cSize.Y - h - 6)
+        return math.clamp(rawX, 6, maxX), math.clamp(rawY, minY, maxY)
     end
 
     local function updateResponsiveLayout(centerFirstTime)
-        local cSize = getContainerSize()
-        local availW = math.max(240, cSize.X - 12)
-        local availH = math.max(180, cSize.Y - 12)
+        local cSize, minY = getLayoutBounds()
+        local availW = math.max(240, cSize.X - 16)
+        local availH = math.max(180, cSize.Y - minY - 8)
         local newScale = math.clamp(math.min(1, availW / BASE_W, availH / BASE_H), 0.50, 1)
         uiScale.Scale = newScale
 
         if centerFirstTime then
             local cx = math.floor((cSize.X - BASE_W * newScale) * 0.5)
-            local cy = math.floor((cSize.Y - BASE_H * newScale) * 0.5)
+            local cy = math.floor(minY + (availH - BASE_H * newScale) * 0.5)
             local fx, fy = clampPosition(cx, cy)
             main.Position = UDim2.fromOffset(fx, fy)
         else
@@ -2816,9 +2092,7 @@ function F.BuildUI()
     local function bindViewportListener()
         local cam = workspace.CurrentCamera
         if cam then
-            F.TrackConn(cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
-                updateResponsiveLayout(false)
-            end))
+            F.TrackConn(cam:GetPropertyChangedSignal("ViewportSize"):Connect(function() updateResponsiveLayout(false) end))
         end
     end
     bindViewportListener()
@@ -2826,9 +2100,7 @@ function F.BuildUI()
         bindViewportListener()
         updateResponsiveLayout(false)
     end))
-    F.TrackConn(sg:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
-        updateResponsiveLayout(false)
-    end))
+    F.TrackConn(sg:GetPropertyChangedSignal("AbsoluteSize"):Connect(function() updateResponsiveLayout(false) end))
 
     local function topBtn(txt, xOff, w, bgCol, onClick)
         local b = Instance.new("TextButton")
@@ -2849,23 +2121,17 @@ function F.BuildUI()
     topBtn("Unload", -60, 52, Theme.Red, function() Controller:Unload() end)
     local minBtn
     minBtn = topBtn("Min", -118, 50, Theme.Card, function()
-        UI.Minimized = not UI.Minimized
-        body.Visible = not UI.Minimized
-        statusBar.Visible = not UI.Minimized
-        leftEdge.Visible = not UI.Minimized
-        rightEdge.Visible = not UI.Minimized
-        minBtn.Text = UI.Minimized and "Open" or "Min"
-        local targetW = UI.Minimized and MIN_W or BASE_W
-        local targetH = UI.Minimized and MIN_H or BASE_H
-        main.Size = UDim2.fromOffset(targetW, targetH)
+        minimized = not minimized
+        body.Visible = not minimized
+        statusBar.Visible = not minimized
+        leftEdge.Visible = not minimized
+        rightEdge.Visible = not minimized
+        minBtn.Text = minimized and "Open" or "Min"
+        main.Size = UDim2.fromOffset(minimized and MIN_W or BASE_W, minimized and MIN_H or BASE_H)
         updateResponsiveLayout(false)
     end)
 
-    -- Unified multi-touch & mouse drag handler
-    local activeDragInput = nil
-    local dragStart = nil
-    local startPos = nil
-
+    local activeDragInput, dragStart, startPos = nil, nil, nil
     local function bindDragHandle(guiObj)
         F.TrackConn(guiObj.InputBegan:Connect(function(inp)
             if activeDragInput then return end
@@ -2876,7 +2142,6 @@ function F.BuildUI()
             end
         end))
     end
-
     bindDragHandle(top)
     bindDragHandle(statusBar)
     bindDragHandle(leftEdge)
@@ -2959,40 +2224,459 @@ function F.BuildUI()
         return page
     end
 
-    F.BuildReplayTab(createTab("Replay", 1))
-    F.BuildMatchTab(createTab("Match", 2))
-    F.BuildSummonTab(createTab("Summon", 3))
-    F.BuildActionsTab(createTab("Actions", 4))
-
-    function UI.RefreshFiles()
-        if not UI.FileScroll then return end
-        for _, ch in ipairs(UI.FileScroll:GetChildren()) do
-            if ch:IsA("TextButton") then ch:Destroy() end
+    local function makeCard(parent, order, titleTxt)
+        local card = Instance.new("Frame")
+        card.LayoutOrder = order
+        card.Size = UDim2.new(1, 0, 0, 0)
+        card.AutomaticSize = Enum.AutomaticSize.Y
+        card.BackgroundColor3 = Theme.Card
+        card.BorderSizePixel = 0
+        card.Parent = parent
+        makeCorner(card, 8)
+        makeStroke(card, Theme.Stroke, 1)
+        makePad(card, 10, 10, 8, 8)
+        makeList(card, 6)
+        if titleTxt then
+            local h = Instance.new("TextLabel")
+            h.LayoutOrder = 0
+            h.Size = UDim2.new(1, 0, 0, 16)
+            h.BackgroundTransparency = 1
+            h.Font = Enum.Font.GothamBold
+            h.TextSize = 12
+            h.TextXAlignment = Enum.TextXAlignment.Left
+            h.TextColor3 = Theme.Accent
+            h.Text = titleTxt
+            h.Parent = card
         end
-        for idx, mName in ipairs(F.ListMacros()) do
+        return card
+    end
+
+    local function makeRow(parent, order, h)
+        local r = Instance.new("Frame")
+        r.LayoutOrder = order
+        r.Size = UDim2.new(1, 0, 0, h or 26)
+        r.BackgroundTransparency = 1
+        r.Parent = parent
+        return r
+    end
+
+    local function addToggle(parent, order, labelTxt, key)
+        local row = makeRow(parent, order, 26)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(1, -56, 1, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextColor3 = Theme.Text
+        lbl.Text = labelTxt
+        lbl.Parent = row
+
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.fromOffset(50, 22)
+        btn.Position = UDim2.new(1, -50, 0.5, -11)
+        btn.Font = Enum.Font.GothamBold
+        btn.TextSize = 11
+        btn.TextColor3 = Theme.Text
+        btn.Parent = row
+        makeCorner(btn, 5)
+        local function refresh()
+            local v = Config[key] == true
+            btn.BackgroundColor3 = v and Theme.Green or Theme.Sidebar
+            btn.Text = v and "ON" or "OFF"
+        end
+        refresh()
+        F.TrackConn(btn.Activated:Connect(function()
+            Config[key] = not Config[key]
+            F.SaveConfig()
+            refresh()
+        end))
+    end
+
+    local function addCycle(parent, order, labelTxt, key, options, onChange)
+        local row = makeRow(parent, order, 26)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(0.50, 0, 1, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextColor3 = Theme.Text
+        lbl.Text = labelTxt
+        lbl.Parent = row
+
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(0.48, 0, 0, 24)
+        btn.Position = UDim2.new(0.52, 0, 0.5, -12)
+        btn.BackgroundColor3 = Theme.Sidebar
+        btn.Font = Enum.Font.GothamSemibold
+        btn.TextSize = 11
+        btn.TextColor3 = Theme.Accent
+        btn.Parent = row
+        makeCorner(btn, 5)
+        makeStroke(btn, Theme.Stroke, 1)
+        local function refresh() btn.Text = tostring(Config[key]) end
+        refresh()
+        F.TrackConn(btn.Activated:Connect(function()
+            local idx = table.find(options, Config[key]) or 0
+            Config[key] = options[(idx % #options) + 1]
+            F.SaveConfig()
+            refresh()
+            if onChange then onChange(Config[key]) end
+        end))
+    end
+
+    local function addStepper(parent, order, labelTxt, key, stepVal, minVal, maxVal, fmt)
+        local row = makeRow(parent, order, 26)
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(0.50, 0, 1, 0)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextColor3 = Theme.Text
+        lbl.Text = labelTxt
+        lbl.Parent = row
+
+        local valLbl = Instance.new("TextLabel")
+        valLbl.Size = UDim2.new(0.24, 0, 0, 22)
+        valLbl.Position = UDim2.new(0.64, 0, 0.5, -11)
+        valLbl.BackgroundColor3 = Theme.Sidebar
+        valLbl.Font = Enum.Font.GothamBold
+        valLbl.TextSize = 11
+        valLbl.TextColor3 = Theme.Text
+        valLbl.Parent = row
+        makeCorner(valLbl, 5)
+        local function refresh() valLbl.Text = string.format(fmt, Config[key]) end
+        refresh()
+
+        local function mk(x, txt, d)
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.new(0.11, 0, 0, 22)
+            b.Position = UDim2.new(x, 0, 0.5, -11)
+            b.BackgroundColor3 = Theme.Sidebar
+            b.Font = Enum.Font.GothamBold
+            b.TextSize = 12
+            b.TextColor3 = Theme.Text
+            b.Text = txt
+            b.Parent = row
+            makeCorner(b, 5)
+            F.TrackConn(b.Activated:Connect(function()
+                Config[key] = math.round(math.clamp(Config[key] + d, minVal, maxVal) * 100) / 100
+                F.SaveConfig()
+                refresh()
+            end))
+        end
+        mk(0.52, "-", -stepVal)
+        mk(0.89, "+", stepVal)
+    end
+
+    local function addButtonRow(parent, order, defs)
+        local row = makeRow(parent, order, 26)
+        local n = #defs
+        local gap = 0.02
+        local w = (1 - gap * (n - 1)) / n
+        local out = {}
+        for i, d in ipairs(defs) do
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.new(w, 0, 1, 0)
+            b.Position = UDim2.new((i - 1) * (w + gap), 0, 0, 0)
+            b.BackgroundColor3 = d.Color or Theme.Sidebar
+            b.Font = Enum.Font.GothamSemibold
+            b.TextSize = 11
+            b.TextColor3 = Theme.Text
+            b.Text = d.Text
+            b.Parent = row
+            makeCorner(b, 5)
+            makeStroke(b, Theme.Stroke, 1)
+            F.TrackConn(b.Activated:Connect(d.Callback))
+            out[d.Key or i] = b
+        end
+        return out
+    end
+
+    -- TAB 1: MACRO & REPLAY (With Click-to-Highlight -> Load Macro List)
+    local tabMacro = createTab("Replay", 1)
+    local cardCtrl = makeCard(tabMacro, 1, "Record & Replay")
+    local nameRow = makeRow(cardCtrl, 1, 26)
+    local nameBox = Instance.new("TextBox")
+    nameBox.Size = UDim2.new(0.62, 0, 1, 0)
+    nameBox.BackgroundColor3 = Theme.Sidebar
+    nameBox.Font = Enum.Font.GothamSemibold
+    nameBox.TextSize = 11
+    nameBox.TextColor3 = Theme.Text
+    nameBox.PlaceholderText = "Macro Name..."
+    nameBox.ClearTextOnFocus = false
+    nameBox.Text = Config.SelectedMacro
+    nameBox.Parent = nameRow
+    makeCorner(nameBox, 5)
+    makeStroke(nameBox, Theme.Stroke, 1)
+    makePad(nameBox, 8, 8, 0, 0)
+    UI.MacroNameBox = nameBox
+    UI.HighlightedMacro = Config.SelectedMacro
+
+    local saveBtn = Instance.new("TextButton")
+    saveBtn.Size = UDim2.new(0.18, 0, 1, 0)
+    saveBtn.Position = UDim2.new(0.64, 0, 0, 0)
+    saveBtn.BackgroundColor3 = Theme.Accent
+    saveBtn.Font = Enum.Font.GothamBold
+    saveBtn.TextSize = 11
+    saveBtn.TextColor3 = Theme.Text
+    saveBtn.Text = "Save"
+    saveBtn.Parent = nameRow
+    makeCorner(saveBtn, 5)
+    F.TrackConn(saveBtn.Activated:Connect(function()
+        nameBox.Text = F.SanitizeName(nameBox.Text)
+        F.SaveMacro(nameBox.Text)
+    end))
+
+    local loadBtn = Instance.new("TextButton")
+    loadBtn.Size = UDim2.new(0.16, 0, 1, 0)
+    loadBtn.Position = UDim2.new(0.84, 0, 0, 0)
+    loadBtn.BackgroundColor3 = Theme.Green
+    loadBtn.Font = Enum.Font.GothamBold
+    loadBtn.TextSize = 11
+    loadBtn.TextColor3 = Theme.Text
+    loadBtn.Text = "Load"
+    loadBtn.Parent = nameRow
+    makeCorner(loadBtn, 5)
+    F.TrackConn(loadBtn.Activated:Connect(function()
+        local pick = (nameBox.Text ~= "" and nameBox.Text) or UI.HighlightedMacro
+        nameBox.Text = F.SanitizeName(pick)
+        F.LoadMacro(nameBox.Text)
+    end))
+
+    local replayMacroScroll = Instance.new("ScrollingFrame")
+    replayMacroScroll.LayoutOrder = 2
+    replayMacroScroll.Size = UDim2.new(1, 0, 0, 82)
+    replayMacroScroll.BackgroundColor3 = Theme.Sidebar
+    replayMacroScroll.BorderSizePixel = 0
+    replayMacroScroll.ScrollBarThickness = 6
+    replayMacroScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    replayMacroScroll.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+    replayMacroScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    replayMacroScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    replayMacroScroll.Parent = cardCtrl
+    makeCorner(replayMacroScroll, 6)
+    makePad(replayMacroScroll, 6, 8, 4, 4)
+    makeList(replayMacroScroll, 3)
+
+    UI.MacroActionBtns = addButtonRow(cardCtrl, 3, {
+        { Key = "Rec", Text = "Record", Color = Theme.Sidebar, Callback = function()
+            if MacroState.IsRecording then F.StopRecording() else F.StartRecording() end
+        end },
+        { Key = "Play", Text = "Replay", Color = Theme.Sidebar, Callback = function()
+            if MacroState.IsPlaying then F.StopPlayback() else F.StartPlayback() end
+        end },
+        { Key = "Stop", Text = "Stop", Color = Theme.Sidebar, Callback = function()
+            F.StopRecording()
+            F.StopPlayback()
+        end },
+        { Key = "Clear", Text = "Clear", Color = Theme.Sidebar, Callback = function() F.ClearMacro() end },
+    })
+
+    addCycle(cardCtrl, 4, "Replay Timing Mode", "PlaybackTimingOverride", TIMING_MODES, function() State.StepsDirty = true end)
+    addToggle(cardCtrl, 5, "Auto-Replay On Match Start", "AutoPlayMacro")
+    addToggle(cardCtrl, 6, "Safe Pacing", "SafePacing")
+    addToggle(cardCtrl, 7, "Record Only Sell Timed", "RecordOnlySellTimed")
+    addToggle(cardCtrl, 8, "Wait If Unit Stunned", "WaitIfStunned")
+
+    local cardSteps = makeCard(tabMacro, 2, "Macro Steps")
+    local stepHdr = Instance.new("TextLabel")
+    stepHdr.LayoutOrder = 1
+    stepHdr.Size = UDim2.new(1, 0, 0, 16)
+    stepHdr.BackgroundTransparency = 1
+    stepHdr.Font = Enum.Font.Code
+    stepHdr.TextSize = 11
+    stepHdr.TextXAlignment = Enum.TextXAlignment.Left
+    stepHdr.TextColor3 = Theme.SubText
+    stepHdr.Text = "Steps: 0"
+    stepHdr.Parent = cardSteps
+    UI.StepHeaderLabel = stepHdr
+
+    addButtonRow(cardSteps, 2, {
+        { Text = "Reset Step 1", Color = Theme.Sidebar, Callback = function()
+            MacroState.CurrentStep = 1
+            MacroState.SoldUnits = {}
+            MacroState.PlayUnitMap = {}
+            State.StepsDirty = true
+            F.SetStatus("Reset to Step 1")
+        end },
+        { Text = "Trim Last", Color = Theme.Sidebar, Callback = function()
+            if #MacroState.Steps > 0 then
+                table.remove(MacroState.Steps)
+                State.StepsDirty = true
+            end
+        end },
+    })
+
+    local stepScroll = Instance.new("ScrollingFrame")
+    stepScroll.LayoutOrder = 3
+    stepScroll.Size = UDim2.new(1, 0, 0, 110)
+    stepScroll.BackgroundColor3 = Theme.Sidebar
+    stepScroll.BorderSizePixel = 0
+    stepScroll.ScrollBarThickness = 6
+    stepScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    stepScroll.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+    stepScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    stepScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    stepScroll.Parent = cardSteps
+    makeCorner(stepScroll, 6)
+    makePad(stepScroll, 6, 8, 4, 4)
+    makeList(stepScroll, 2)
+
+    -- TAB 2: MATCH, SKIP & PLAY AGAIN
+    local tabMatch = createTab("Match", 2)
+    local cardVote = makeCard(tabMatch, 1, "Voting & Wave Skip")
+    addToggle(cardVote, 1, "Auto-Vote Difficulty", "AutoVoteDifficulty")
+    addToggle(cardVote, 2, "Auto-Detect Event Difficulty", "AutoDetectEventDiff")
+    addCycle(cardVote, 3, "Target Difficulty", "TargetDifficulty", DIFFICULTIES)
+    addToggle(cardVote, 4, "Auto-Skip Waves", "AutoSkipWaves")
+
+    local noSkipRow = makeRow(cardVote, 5, 26)
+    local noSkipLbl = Instance.new("TextLabel")
+    noSkipLbl.Size = UDim2.new(0.50, 0, 1, 0)
+    noSkipLbl.BackgroundTransparency = 1
+    noSkipLbl.Font = Enum.Font.Gotham
+    noSkipLbl.TextSize = 12
+    noSkipLbl.TextXAlignment = Enum.TextXAlignment.Left
+    noSkipLbl.TextColor3 = Theme.Text
+    noSkipLbl.Text = "Stop Skip Waves"
+    noSkipLbl.Parent = noSkipRow
+
+    local noSkipBox = Instance.new("TextBox")
+    noSkipBox.Size = UDim2.new(0.48, 0, 0, 24)
+    noSkipBox.Position = UDim2.new(0.52, 0, 0.5, -12)
+    noSkipBox.BackgroundColor3 = Theme.Sidebar
+    noSkipBox.Font = Enum.Font.GothamSemibold
+    noSkipBox.TextSize = 11
+    noSkipBox.TextColor3 = Theme.Text
+    noSkipBox.PlaceholderText = "e.g. 5-15, 49+"
+    noSkipBox.ClearTextOnFocus = false
+    noSkipBox.Text = tostring(Config.NoSkipWaves or "")
+    noSkipBox.Parent = noSkipRow
+    makeCorner(noSkipBox, 5)
+    makeStroke(noSkipBox, Theme.Stroke, 1)
+    makePad(noSkipBox, 8, 8, 0, 0)
+    UI.NoSkipBox = noSkipBox
+
+    F.TrackConn(noSkipBox:GetPropertyChangedSignal("Text"):Connect(function()
+        if UI.SuppressNoSkipSignal then return end
+        Config.NoSkipWaves = tostring(noSkipBox.Text or ""):match("^%s*(.-)%s*$") or ""
+        State.LastBlockedWaveNotified = nil
+    end))
+    F.TrackConn(noSkipBox.FocusLost:Connect(function()
+        Config.NoSkipWaves = tostring(noSkipBox.Text or ""):match("^%s*(.-)%s*$") or ""
+        UI.SuppressNoSkipSignal = true
+        noSkipBox.Text = Config.NoSkipWaves
+        UI.SuppressNoSkipSignal = false
+        State.LastBlockedWaveNotified = nil
+        F.SaveConfig()
+    end))
+
+    addToggle(cardVote, 6, "Sync No-Skip (Multi-Acc)", "SyncNoSkipMultiAcc")
+    addToggle(cardVote, 7, "Auto-Skip Intermission", "AutoSkipIntermission")
+
+    local cardEnd = makeCard(tabMatch, 2, "End-of-Match & Safety")
+    addCycle(cardEnd, 1, "End Action", "AutoEndAction", END_ACTIONS)
+    addStepper(cardEnd, 2, "End Action Delay", "AutoEndDelay", 0.5, 0.0, 10.0, "%.1fs")
+    addToggle(cardEnd, 3, "Anti-AFK", "AntiAFK")
+
+    -- TAB 3: QUICK ACTIONS & SAVED FILES
+    local tabActions = createTab("Actions", 3)
+    local cardQuick = makeCard(tabActions, 1, "Owned Units Quick Actions")
+    addButtonRow(cardQuick, 1, {
+        { Text = "Upgrade All x1", Color = Theme.Green, Callback = function() F.UpgradeAllUnits(false) end },
+        { Text = "Max All Units", Color = Theme.Accent, Callback = function() F.UpgradeAllUnits(true) end },
+    })
+    addButtonRow(cardQuick, 2, {
+        { Text = "Sell Farms", Color = Theme.Amber, Callback = function() F.SellUnits(true) end },
+        { Text = "Sell All Units", Color = Theme.Red, Callback = function() F.SellUnits(false) end },
+    })
+
+    local cardFiles = makeCard(tabActions, 2, "Saved Macro Files (Click -> Highlight -> Load)")
+    addButtonRow(cardFiles, 1, {
+        { Text = "Load Selected", Color = Theme.Green, Callback = function()
+            local pick = (UI.HighlightedMacro ~= "" and UI.HighlightedMacro) or nameBox.Text
+            nameBox.Text = F.SanitizeName(pick)
+            F.LoadMacro(nameBox.Text)
+        end },
+        { Text = "Refresh", Color = Theme.Sidebar, Callback = function() State.FileListDirty = true end },
+        { Text = "Delete", Color = Theme.Red, Callback = function()
+            local pick = (UI.HighlightedMacro ~= "" and UI.HighlightedMacro) or nameBox.Text
+            F.DeleteMacro(pick)
+        end },
+    })
+
+    local fileScroll = Instance.new("ScrollingFrame")
+    fileScroll.LayoutOrder = 2
+    fileScroll.Size = UDim2.new(1, 0, 0, 110)
+    fileScroll.BackgroundColor3 = Theme.Sidebar
+    fileScroll.BorderSizePixel = 0
+    fileScroll.ScrollBarThickness = 6
+    fileScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    fileScroll.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+    fileScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    fileScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    fileScroll.Parent = cardFiles
+    makeCorner(fileScroll, 6)
+    makePad(fileScroll, 6, 8, 4, 4)
+    makeList(fileScroll, 4)
+
+    local function populateMacroScroll(targetScroll, list)
+        for _, ch in ipairs(targetScroll:GetChildren()) do
+            if ch:IsA("GuiObject") then ch:Destroy() end
+        end
+        if #list == 0 then
+            local empty = Instance.new("TextLabel")
+            empty.Size = UDim2.new(1, 0, 0, 22)
+            empty.BackgroundTransparency = 1
+            empty.Font = Enum.Font.Code
+            empty.TextSize = 11
+            empty.TextColor3 = Theme.SubText
+            empty.Text = "No saved macros yet"
+            empty.Parent = targetScroll
+            return
+        end
+        for idx, mName in ipairs(list) do
+            local isHighlighted = (mName == UI.HighlightedMacro)
+            local isLoaded = (mName == Config.SelectedMacro)
+            local stepCnt = State.MacroStepCache[mName] or 0
             local fb = Instance.new("TextButton")
             fb.LayoutOrder = idx
             fb.Size = UDim2.new(1, 0, 0, 24)
-            fb.BackgroundColor3 = (mName == Config.SelectedMacro) and Theme.Accent or Theme.Card
+            fb.BackgroundColor3 = isHighlighted and Theme.Accent or Theme.Card
             fb.Font = Enum.Font.GothamSemibold
             fb.TextSize = 11
             fb.TextXAlignment = Enum.TextXAlignment.Left
             fb.TextColor3 = Theme.Text
-            fb.Text = "  " .. mName
-            fb.Parent = UI.FileScroll
+            fb.Text = string.format("  %s%s (%d steps)", isLoaded and "[LOADED] " or "", mName, stepCnt)
+            fb.Parent = targetScroll
             makeCorner(fb, 4)
+            if isLoaded then
+                makeStroke(fb, Theme.Green, 1.2)
+            end
             F.TrackConn(fb.Activated:Connect(function()
-                if UI.MacroNameBox then UI.MacroNameBox.Text = mName end
-                F.LoadMacro(mName)
+                UI.HighlightedMacro = mName
+                nameBox.Text = mName
+                UI.RefreshFiles()
             end))
         end
+    end
+
+    function UI.RefreshFiles()
+        local list = F.ListMacros()
+        if #list > 0 and (UI.HighlightedMacro == "" or not table.find(list, UI.HighlightedMacro)) then
+            UI.HighlightedMacro = table.find(list, Config.SelectedMacro) and Config.SelectedMacro or list[1]
+        end
+        populateMacroScroll(replayMacroScroll, list)
+        populateMacroScroll(fileScroll, list)
         State.FileListDirty = false
     end
 
     function UI.RefreshSteps()
-        if not (UI.StepHeaderLabel and UI.StepScroll) then return end
-        UI.StepHeaderLabel.Text = string.format("Steps: %d | Cur: %d | Mode: %s", #MacroState.Steps, MacroState.CurrentStep, F.GetEffectiveTimingMode())
-        for _, ch in ipairs(UI.StepScroll:GetChildren()) do
+        stepHdr.Text = string.format("Loaded: %s | Steps: %d | Cur: %d | Mode: %s", tostring(Config.SelectedMacro), #MacroState.Steps, MacroState.CurrentStep, F.GetEffectiveTimingMode())
+        for _, ch in ipairs(stepScroll:GetChildren()) do
             if ch:IsA("TextLabel") then ch:Destroy() end
         end
         local total = #MacroState.Steps
@@ -3026,57 +2710,26 @@ function F.BuildUI()
             lbl.TextColor3 = (i < MacroState.CurrentStep and MacroState.IsPlaying) and Theme.SubText
                 or ((i == MacroState.CurrentStep and MacroState.IsPlaying) and Theme.Green or Theme.Text)
             lbl.Text = line
-            lbl.Parent = UI.StepScroll
+            lbl.Parent = stepScroll
         end
         State.StepsDirty = false
     end
 
-    selectTab(F.GetPlaceMode() == "LOBBY" and "Summon" or "Replay")
+    selectTab("Replay")
     updateResponsiveLayout(true)
 end
 
 function F.StartUIRefreshLoop()
     F.SpawnLoop(function()
         while Controller.Running do
-            local pMode = F.GetPlaceMode()
+            local md = S.ReplicatedStorage:FindFirstChild("MatchData")
+            local mapId = (md and md:FindFirstChild("MapId") and tostring(md.MapId.Value)) or "Lobby"
+            local wave, mTime = F.GetMatchWaveAndTime()
+            local skipTag = (wave > 0 and Config.AutoSkipWaves and F.IsWaveSkipBlocked(wave, Config.NoSkipWaves)) and " [NO-SKIP]" or ""
             if UI.StatusLabel then
-                if pMode == "LOBBY" then
-                    UI.StatusLabel.Text = string.format("%s | Lobby | Coins:%d | %s",
-                        State.BridgeStatusText, math.floor(State.CurrentCoins), State.SummonStatusText)
-                else
-                    local md = S.ReplicatedStorage:FindFirstChild("MatchData")
-                    local mapId = (md and md:FindFirstChild("MapId") and tostring(md.MapId.Value)) or "Match"
-                    local wave, mTime = F.GetMatchWaveAndTime()
-                    local skipTag = (wave > 0 and Config.AutoSkipWaves and F.IsWaveSkipBlocked(wave, Config.NoSkipWaves)) and " [NO-SKIP]" or ""
-                    UI.StatusLabel.Text = string.format("%s | %s | W%d%s %.0fs | $%d | %s",
-                        State.BridgeStatusText, mapId, wave, skipTag, mTime, F.GetMoney(), MacroState.StatusText)
-                end
+                UI.StatusLabel.Text = string.format("%s | %s | W%d%s %.0fs | $%d | %s",
+                    State.BridgeStatusText, mapId, wave, skipTag, mTime, F.GetMoney(), MacroState.StatusText)
             end
-
-            if UI.CoinLabel then
-                UI.CoinLabel.Text = string.format("Coins: %d  |  Summoned: %d", math.floor(State.CurrentCoins), State.SummonCount)
-            end
-            if UI.CoinProgressFill then
-                UI.CoinProgressFill.Size = UDim2.new(math.clamp(State.CurrentCoins / 900, 0, 1), 0, 1, 0)
-            end
-            if UI.SummonRuleLabel then
-                if Config.Summon900 and Config.Summon100 then
-                    UI.SummonRuleLabel.Text = "Priority: 900 (10x) -> Below 900: 100 (1x)"
-                elseif Config.Summon900 then
-                    UI.SummonRuleLabel.Text = "Mode: 900 (10x) Only"
-                elseif Config.Summon100 then
-                    UI.SummonRuleLabel.Text = "Mode: 100 (1x) Only"
-                else
-                    UI.SummonRuleLabel.Text = "Mode: Idle"
-                end
-            end
-            if UI.SummonStatusLabel then
-                UI.SummonStatusLabel.Text = "Status: " .. State.SummonStatusText
-            end
-            if UI.SummonSyncLabel then
-                UI.SummonSyncLabel.Text = State.SyncText
-            end
-
             if UI.MacroActionBtns then
                 local recB, playB = UI.MacroActionBtns.Rec, UI.MacroActionBtns.Play
                 if recB then
@@ -3096,7 +2749,7 @@ function F.StartUIRefreshLoop()
 end
 
 -- ============================================================================
--- 12. UNLOAD & STARTUP
+-- 11. UNLOAD & STARTUP
 -- ============================================================================
 function Controller:Unload()
     if not self.Running then return end
@@ -3104,7 +2757,6 @@ function Controller:Unload()
     MacroState.IsRecording = false
     MacroState.IsPlaying = false
     F.ClearRecordConnections()
-    table.clear(State.GameSyncHooks)
     for _, c in ipairs(self.Connections) do pcall(function() c:Disconnect() end) end
     table.clear(self.Connections)
     for _, c in ipairs(self.BridgeConnections) do pcall(function() c:Disconnect() end) end
@@ -3119,17 +2771,9 @@ function Controller:Unload()
 end
 
 F.BuildUI()
+F.InitGameData()
 F.InitNetwork()
-
-if F.GetPlaceMode() == "MATCH" then
-    F.InitGameData(10)
-    F.SyncEquippedTroops()
-else
-    F.InitGameData(0)
-    State.CurrentCoins = F.ReadCoins()
-    F.BindGameAutoSellUI()
-end
-
+F.SyncEquippedTroops()
 if Config.SelectedMacro and Config.SelectedMacro ~= "" then
     F.LoadMacro(Config.SelectedMacro)
 end
@@ -3139,9 +2783,10 @@ F.StartAutomationLoops()
 F.StartUIRefreshLoop()
 
 do
+    local isLobby = S.ReplicatedStorage:FindFirstChild("IsLobby")
     local md = S.ReplicatedStorage:FindFirstChild("MatchData")
     local curWave = md and md:FindFirstChild("CurrentWave") and tonumber(md.CurrentWave.Value) or 0
-    if Config.AutoPlayMacro and #MacroState.Steps > 0 and F.GetPlaceMode() == "MATCH" and curWave == 1 and #F.GetOwnedTroopModels() == 0 then
+    if Config.AutoPlayMacro and #MacroState.Steps > 0 and (not isLobby or isLobby.Value == false) and curWave == 1 and #F.GetOwnedTroopModels() == 0 then
         F.StartPlayback()
     end
 end
