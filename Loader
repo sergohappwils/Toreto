@@ -1,6 +1,5 @@
 wait(5)
 
-
 if not game:IsLoaded() then
     game.Loaded:Wait()
 end
@@ -50,6 +49,9 @@ end)
 
 local fromTeleport = (ENV.__TORETO_FROM_TP == true)
 ENV.__TORETO_FROM_TP = nil
+if fromTeleport then
+    ENV.__TORETO_TP_ARMED = nil
+end
 
 if fromTeleport or workspace.DistributedGameTime < 12 then
     print(string.format("[Toreto Loader] Waiting %ss before launch...", tostring(bootDelay)))
