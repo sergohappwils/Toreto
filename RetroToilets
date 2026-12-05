@@ -1,5 +1,3 @@
-wait(5)
-
 if not game:IsLoaded() then
     game.Loaded:Wait()
 end
@@ -17,8 +15,20 @@ local S = {
     CoreGui = game:GetService("CoreGui"),
 }
 
-local ENV = (getgenv and getgenv()) or _G
-if ENV.LegacyTDMacroHub then
+local ENV = (type(getgenv) == "function" and getgenv()) or _G
+local nowClk = os.clock()
+
+-- Block accidental double-launch within 15s of joining the same match server
+if ENV.__TORETO_HUB_GAME == game and (nowClk - (ENV.__TORETO_HUB_AT or 0)) < 15 and workspace.DistributedGameTime < 25 then
+    return
+end
+ENV.__TORETO_HUB_GAME = game
+ENV.__TORETO_HUB_AT = nowClk
+
+local myHubSeq = (ENV.__TORETO_HUB_SEQ or 0) + 1
+ENV.__TORETO_HUB_SEQ = myHubSeq
+
+if ENV.LegacyTDMacroHub and type(ENV.LegacyTDMacroHub.Unload) == "function" then
     pcall(function() ENV.LegacyTDMacroHub:Unload() end)
 end
 
@@ -2772,7 +2782,9 @@ end
 
 F.BuildUI()
 F.InitGameData()
+if ENV.__TORETO_HUB_SEQ ~= myHubSeq or not Controller.Running then return end
 F.InitNetwork()
+if ENV.__TORETO_HUB_SEQ ~= myHubSeq or not Controller.Running then return end
 F.SyncEquippedTroops()
 if Config.SelectedMacro and Config.SelectedMacro ~= "" then
     F.LoadMacro(Config.SelectedMacro)
