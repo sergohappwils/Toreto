@@ -1,5 +1,3 @@
-wait(5)
-
 if not game:IsLoaded() then
     game.Loaded:Wait()
 end
@@ -12,6 +10,13 @@ local VirtualUser       = game:GetService("VirtualUser")
 
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local ENV = (type(getgenv) == "function" and getgenv()) or _G
+local nowClk = os.clock()
+
+if ENV.__TORETO_LOBBY_GAME == game and (nowClk - (ENV.__TORETO_LOBBY_AT or 0)) < 15 and workspace.DistributedGameTime < 25 then
+    return
+end
+ENV.__TORETO_LOBBY_GAME = game
+ENV.__TORETO_LOBBY_AT = nowClk
 
 if ENV.RetroToiletsLobbyHub and type(ENV.RetroToiletsLobbyHub.Unload) == "function" then
     pcall(function() ENV.RetroToiletsLobbyHub:Unload() end)
