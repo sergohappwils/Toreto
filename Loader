@@ -1,10 +1,23 @@
-wait(5)
-
 if not game:IsLoaded() then
     game.Loaded:Wait()
 end
 
 local ENV = (type(getgenv) == "function" and getgenv()) or _G
+local nowClk = os.clock()
+local fromTeleport = (ENV.__TORETO_FROM_TP == true)
+ENV.__TORETO_FROM_TP = nil
+
+-- Prevent duplicate automatic execution (AutoExecute + queue_on_teleport) in the same server/match
+if ENV.__TORETO_LOADER_GAME == game and (nowClk - (ENV.__TORETO_LOADER_AT or 0)) < 20 and workspace.DistributedGameTime < 25 then
+    return
+end
+ENV.__TORETO_LOADER_GAME = game
+ENV.__TORETO_LOADER_AT = nowClk
+
+if fromTeleport then
+    ENV.__TORETO_TP_ARMED = nil
+end
+
 local myLoaderSeq = (ENV.__TORETO_LOADER_SEQ or 0) + 1
 ENV.__TORETO_LOADER_SEQ = myLoaderSeq
 
@@ -41,19 +54,13 @@ pcall(function()
     if isfile and readfile and isfile(DELAY_FILE) then
         local matchStr = readfile(DELAY_FILE):match("([%d%.]+)")
         local num = matchStr and tonumber(matchStr, 10)
-        if num and num >= 1 and num <= 60 then
+        if num and num >= 0 and num <= 60 then
             bootDelay = num
         end
     end
 end)
 
-local fromTeleport = (ENV.__TORETO_FROM_TP == true)
-ENV.__TORETO_FROM_TP = nil
-if fromTeleport then
-    ENV.__TORETO_TP_ARMED = nil
-end
-
-if fromTeleport or workspace.DistributedGameTime < 12 then
+if (fromTeleport or workspace.DistributedGameTime < 12) and bootDelay > 0 then
     print(string.format("[Toreto Loader] Waiting %ss before launch...", tostring(bootDelay)))
     task.wait(bootDelay)
 end
@@ -98,14 +105,16 @@ local function armTeleportQueue()
     local payload = string.format([[
         local E = (type(getgenv) == "function" and getgenv()) or _G
         local now = os.clock()
-        if E.__TORETO_PAYLOAD_LOCK and (now - E.__TORETO_PAYLOAD_LOCK) < 4 then return end
+        if E.__TORETO_PAYLOAD_LOCK and (now - E.__TORETO_PAYLOAD_LOCK) < 10 then return end
         E.__TORETO_PAYLOAD_LOCK = now
-        E.__TORETO_FROM_TP = true
         if not game:IsLoaded() then game.Loaded:Wait() end
+        task.wait(1.5)
+        if E.__TORETO_LOADER_GAME == game then return end
+        E.__TORETO_FROM_TP = true
         local ok, src = pcall(function()
             return game:HttpGet(%q .. "?t=" .. tostring(os.time()))
         end)
-        if ok and type(src) == "string" and #src > 60 then
+        if ok and type(src) == "string" and #src > 60 and not src:match("^404:") then
             if writefile then pcall(writefile, %q, src) end
             local fn = loadstring(src)
             if fn then task.spawn(fn) return end
