@@ -526,12 +526,22 @@ local MACRO_FOLDER     = ROOT_FOLDER .. "/Macros"
 local CONFIG_FILE      = ROOT_FOLDER .. "/config.json"
 local SHARED_SKIP_FILE = ROOT_FOLDER .. "/shared_skip_waves.txt"
 
+local BOOST_IDS = { "2xLuckBoost", "2xCoinsBoost" }
+local BOOST_DISPLAY = {
+    ["2xLuckBoost"] = "Luck Boost",
+    ["2xCoinsBoost"] = "2x Coins Boost",
+}
+local BOOST_BUY_MODES = { "10x > 1x", "1x Only", "10x Only" }
+local BUY_ROTATE_TARGETS = { "Crate", "2xLuckBoost", "2xCoinsBoost" }
+local LOCKED_EVENT_QUESTS = { BeatWaves = true, OpenCrates = true }
+
 local Config = {
     Cost10x = 900,
     Cost1x = 100,
     SummonInterval = 0.75,
     SyncInterval = 0.45,
     BuyInterval = 0.85,
+    ClaimInterval = 0.60,
 }
 
 local DefaultSharedConfig = {
@@ -567,6 +577,15 @@ local DefaultSharedConfig = {
     LiftTpCooldown = 10,
     AutoBuyEventCrates = false,
     SelectedEventCrate = "",
+    AutoBuyLuckBoost = false,
+    AutoBuyCoinsBoost = false,
+    BoostBuyMode = "10x > 1x",
+    AutoUseLuckBoost = false,
+    AutoUseCoinsBoost = false,
+    AutoClaimBattlepass = false,
+    AutoClaimDailyQuests = false,
+    AutoClaimWeeklyQuests = false,
+    AutoClaimEventQuests = false,
     SelectedTradeCrate = "SantaCrate",
     SelectedTradeCategory = "Crates",
     TradeFilterMode = "All",
@@ -601,6 +620,8 @@ local State = {
     PresentCurrencyId = nil,
     SummonCount = 0,
     BuyCount = 0,
+    BoostBuyCount = 0,
+    ClaimCount = 0,
     LastUnitText = "",
     WireReady = false,
     WireStatus = "Connecting Wire...",
@@ -608,6 +629,9 @@ local State = {
     SyncText = "Game UI Sync: Waiting...",
     LiftStatusText = "Idle",
     BuyStatusText = "Idle",
+    BoostBuyStatusText = "Idle",
+    ClaimStatusText = "Idle",
+    ClaimSummaryText = "Ready -> BP:0 | Daily:0 | Weekly:0 | Event:0 | Claimed:0",
     TradeStatusText = "Waiting for Trade...",
     AutoSell = {
         Basic = false,
@@ -634,6 +658,12 @@ local State = {
     LastSummonSentAt = 0,
     LastSummonConfirmedAt = 0,
     LastBuySentAt = 0,
+    LastBoostUseAt = 0,
+    LastClaimSentAt = 0,
+    LastReplicaFetchAt = 0,
+    FetchingReplica = false,
+    ManualClaimBurst = false,
+    BuyRotateIdx = 0,
     FileListDirty = true,
     LiftListDirty = true,
     TradeListDirty = true,
@@ -644,8 +674,22 @@ local State = {
     TroopDatas = {},
     TroopsMeta = {},
     CurrenciesMeta = {},
+    QuestsMeta = {},
+    ChristmasQuestsMeta = {},
     PlayerData = nil,
     EventCrateOffers = {},
+    EventBoostOffers = {
+        ["2xLuckBoost"] = { BoostId = "2xLuckBoost", DisplayName = "Luck Boost" },
+        ["2xCoinsBoost"] = { BoostId = "2xCoinsBoost", DisplayName = "2x Coins Boost" },
+    },
+    BoostInv = { ["2xLuckBoost"] = 0, ["2xCoinsBoost"] = 0 },
+    BoostTimers = { ["2xLuckBoost"] = 0, ["2xCoinsBoost"] = 0 },
+    BoostUseCooldowns = { ["2xLuckBoost"] = 0, ["2xCoinsBoost"] = 0 },
+    HasDoubleCoinsPass = false,
+    ReadyCounts = { BP = 0, Daily = 0, Weekly = 0, Event = 0 },
+    ClaimCandidates = {},
+    ClaimCandidateCount = 0,
+    ClaimCooldowns = {},
     LiftMaps = {},
     InElevator = false,
     CurrentLiftId = nil,
@@ -669,6 +713,7 @@ local LoopTimers = {
     SyncElapsed = 0,
     LiftElapsed = 0,
     BuyElapsed = 0,
+    ClaimElapsed = 0,
     TradeElapsed = 0,
 }
 
@@ -684,6 +729,7 @@ local UI = {
     HighlightedLiftMap = "",
     HighlightedTradeItem = "",
     HighlightedTradeCat = "Crates",
+    UpdateAllCanvases = nil,
 }
 
 local function trackConn(conn)
@@ -852,6 +898,8 @@ function F.InitLobbyMetadata()
         local crMeta = folder:FindFirstChild("Crates")
         local trDatas = folder:FindFirstChild("TroopDatas")
         local trMeta = folder:FindFirstChild("Troops")
+        local qdMod = folder:FindFirstChild("QuestsData")
+        local cqMod = folder:FindFirstChild("ChristmasQuests")
         if cMod and cMod:IsA("ModuleScript") then
             local ok, res = pcall(require, cMod)
             if ok and type(res) == "table" then State.CrateDatas = res end
@@ -867,6 +915,16 @@ function F.InitLobbyMetadata()
         if trMeta and trMeta:IsA("ModuleScript") then
             local ok, res = pcall(require, trMeta)
             if ok and type(res) == "table" then State.TroopsMeta = res end
+        end
+        if qdMod and qdMod:IsA("ModuleScript") then
+            local ok, res = pcall(require, qdMod)
+            if ok and type(res) == "table" then
+                State.QuestsMeta = type(res.Quests) == "table" and res.Quests or res
+            end
+        end
+        if cqMod and cqMod:IsA("ModuleScript") then
+            local ok, res = pcall(require, cqMod)
+            if ok and type(res) == "table" then State.ChristmasQuestsMeta = res end
         end
         if trDatas and trDatas:IsA("ModuleScript") then
             task.spawn(function()
@@ -1072,24 +1130,33 @@ local function parseTradeFolder(tradeObj)
 end
 
 local function fetchPlayerReplica()
+    if State.FetchingReplica then return false end
+    State.FetchingReplica = true
+    State.LastReplicaFetchAt = os.clock()
+
     local targetName = "PlayerData-" .. tostring(LocalPlayer.UserId)
+    local found = false
     local ok, replicas = invokeBridgeFunc("GetActiveReplicas", 4.0)
     if ok and type(replicas) == "table" then
         for _, entry in pairs(replicas) do
             if type(entry) == "table" and entry[3] == targetName and type(entry[1]) == "table" then
                 State.PlayerData = entry[1]
                 State.TradeListDirty = true
-                return true
+                found = true
+                break
             end
         end
     end
-    local ok2, single = invokeBridgeFunc("RequestReplica", 3.0, targetName)
-    if ok2 and type(single) == "table" and type(single[1]) == "table" then
-        State.PlayerData = single[1]
-        State.TradeListDirty = true
-        return true
+    if not found then
+        local ok2, single = invokeBridgeFunc("RequestReplica", 3.0, targetName)
+        if ok2 and type(single) == "table" and type(single[1]) == "table" then
+            State.PlayerData = single[1]
+            State.TradeListDirty = true
+            found = true
+        end
     end
-    return false
+    State.FetchingReplica = false
+    return found
 end
 
 local function initNetworkWire()
@@ -1262,6 +1329,19 @@ local function readCoins()
     return 0
 end
 
+local function findEventFrame(lobby)
+    if not lobby then return nil end
+    local direct = lobby:FindFirstChild("ChristmasEventFrame")
+    if direct then return direct end
+    for _, child in ipairs(lobby:GetChildren()) do
+        local low = string.lower(child.Name)
+        if string.find(low, "eventframe", 1, true) or string.find(low, "christmas", 1, true) then
+            return child
+        end
+    end
+    return nil
+end
+
 local function readPresents()
     local curTbl = State.PlayerData and State.PlayerData.Currencies
     if type(curTbl) == "table" then
@@ -1279,15 +1359,14 @@ local function readPresents()
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local lobby = pg and pg:FindFirstChild("Lobby")
     if lobby then
-        for _, child in ipairs(lobby:GetChildren()) do
-            if string.find(string.lower(child.Name), "eventframe", 1, true) or string.find(string.lower(child.Name), "christmas", 1, true) then
-                local pAmt = child:FindFirstChild("PresentAmount")
-                local lay = pAmt and pAmt:FindFirstChild("CurrencyLayout")
-                local lbl = lay and lay:FindFirstChild("AmountLabel")
-                if lbl and lbl:IsA("TextLabel") then
-                    local parsed = tonumber((string.gsub(lbl.Text, "[,%s]", "")))
-                    if parsed then return parsed end
-                end
+        local eventFrame = findEventFrame(lobby)
+        if eventFrame then
+            local pAmt = eventFrame:FindFirstChild("PresentAmount")
+            local lay = pAmt and pAmt:FindFirstChild("CurrencyLayout")
+            local lbl = lay and lay:FindFirstChild("AmountLabel")
+            if lbl and lbl:IsA("TextLabel") then
+                local parsed = tonumber((string.gsub(lbl.Text, "[,%s]", "")))
+                if parsed then return parsed end
             end
         end
         local currFrame = lobby:FindFirstChild("CurrenciesFrame")
@@ -1302,20 +1381,62 @@ local function readPresents()
     return 0
 end
 
-local function parseBtnPrice(btnObj)
+local function parsePriceLabel(lbl, minVal)
+    if not (lbl and lbl:IsA("TextLabel")) then return nil end
+    local raw = tostring(lbl.Text or "")
+    local low = string.lower(raw)
+    if string.find(low, "robux", 1, true) or string.find(low, "r$", 1, true) then
+        return nil
+    end
+    local cleaned = string.gsub(raw, "[,%s]", "")
+    if string.match(cleaned, "^Buy%d+$") then return nil end
+    local n = tonumber(cleaned:match("(%d+)"))
+    if n and n >= (minVal or 1) then
+        return n
+    end
+    return nil
+end
+
+local function parseCrateBtnPrice(btnObj)
     if not btnObj then return nil end
+    local direct = btnObj:FindFirstChild("Price") or btnObj:FindFirstChild("RobuxPrice")
+    local directNum = parsePriceLabel(direct, 10)
+    if directNum then return directNum end
     for _, desc in ipairs(btnObj:GetDescendants()) do
-        if desc:IsA("TextLabel") then
-            local txt = string.gsub(desc.Text, "[,%s]", "")
-            if not string.match(txt, "^Buy%d+$") then
-                local n = tonumber(txt:match("(%d+)"))
-                if n and n >= 10 then
-                    return n
-                end
+        if desc:IsA("TextLabel") and desc.Name ~= "Amount" then
+            local n = parsePriceLabel(desc, 10)
+            if n then return n end
+        end
+    end
+    return nil
+end
+
+local function parseBoostBtnPrice(btnObj)
+    if not btnObj then return nil end
+    local direct = btnObj:FindFirstChild("RobuxPrice") or btnObj:FindFirstChild("Price")
+    local directNum = parsePriceLabel(direct, 1)
+    if directNum then return directNum end
+    for _, desc in ipairs(btnObj:GetDescendants()) do
+        if desc:IsA("TextLabel") and desc.Name ~= "Amount" then
+            if string.find(string.lower(desc.Name), "price", 1, true) then
+                local n = parsePriceLabel(desc, 1)
+                if n then return n end
             end
         end
     end
     return nil
+end
+
+function F.GetActiveCrateOffer()
+    local offers = State.EventCrateOffers
+    if #offers == 0 then return nil end
+    local sel = SharedConfig.SelectedEventCrate
+    if sel and sel ~= "" then
+        for _, o in ipairs(offers) do
+            if o.CrateId == sel then return o end
+        end
+    end
+    return offers[1]
 end
 
 function F.DiscoverEventCrates()
@@ -1331,21 +1452,18 @@ function F.DiscoverEventCrates()
     local uiCost1, uiCost3, uiCost10 = nil, nil, nil
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local lobby = pg and pg:FindFirstChild("Lobby")
-    if lobby then
-        for _, child in ipairs(lobby:GetChildren()) do
-            if string.find(string.lower(child.Name), "eventframe", 1, true) then
-                local sf = child:FindFirstChild("ShopFrame")
-                local sl = sf and sf:FindFirstChild("ShopList")
-                local ec = sl and sl:FindFirstChild("EventCrate")
-                local ecInner = ec and ec:FindFirstChild("EventCrate")
-                local ci = ecInner and ecInner:FindFirstChild("CrateInfo")
-                local bc = ci and ci:FindFirstChild("BuyCrates")
-                if bc then
-                    uiCost1 = parseBtnPrice(bc:FindFirstChild("Buy1"))
-                    uiCost3 = parseBtnPrice(bc:FindFirstChild("Buy3"))
-                    uiCost10 = parseBtnPrice(bc:FindFirstChild("Buy10"))
-                end
-            end
+    local eventFrame = findEventFrame(lobby)
+    if eventFrame then
+        local sf = eventFrame:FindFirstChild("ShopFrame")
+        local sl = sf and sf:FindFirstChild("ShopList")
+        local ec = sl and sl:FindFirstChild("EventCrate")
+        local ecInner = ec and ec:FindFirstChild("EventCrate")
+        local ci = ecInner and ecInner:FindFirstChild("CrateInfo")
+        local bc = ci and ci:FindFirstChild("BuyCrates")
+        if bc then
+            uiCost1 = parseCrateBtnPrice(bc:FindFirstChild("Buy1"))
+            uiCost3 = parseCrateBtnPrice(bc:FindFirstChild("Buy3"))
+            uiCost10 = parseCrateBtnPrice(bc:FindFirstChild("Buy10"))
         end
     end
 
@@ -1383,6 +1501,285 @@ function F.DiscoverEventCrates()
         SharedConfig.SelectedEventCrate = offers[1].CrateId
     end
     return offers
+end
+
+function F.DiscoverEventBoosts()
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local lobby = pg and pg:FindFirstChild("Lobby")
+    local eventFrame = findEventFrame(lobby)
+    local sf = eventFrame and eventFrame:FindFirstChild("ShopFrame")
+    local sl = sf and sf:FindFirstChild("ShopList")
+    local sf3 = sl and sl:FindFirstChild("ShopFrame3")
+
+    local ev1 = resolveEventId("ChristmasEvent_Buy1Boost") and "ChristmasEvent_Buy1Boost" or nil
+    local ev10 = resolveEventId("ChristmasEvent_Buy10Boost") and "ChristmasEvent_Buy10Boost" or nil
+    local evUse = resolveEventId("UseTimedBoost") and "UseTimedBoost" or nil
+
+    for _, boostId in ipairs(BOOST_IDS) do
+        local offer = State.EventBoostOffers[boostId]
+        offer.Buy1 = ev1
+        offer.Buy10 = ev10
+        offer.UseEvent = evUse
+        local bf = sf3 and sf3:FindFirstChild(boostId)
+        local bt = bf and bf:FindFirstChild("BoostTypes")
+        if bt then
+            offer.Cost1 = parseBoostBtnPrice(bt:FindFirstChild("1Boost")) or offer.Cost1
+            offer.Cost10 = parseBoostBtnPrice(bt:FindFirstChild("10Boosts")) or offer.Cost10
+        end
+    end
+    return State.EventBoostOffers
+end
+
+function F.DiscoverEventShop()
+    F.DiscoverEventCrates()
+    F.DiscoverEventBoosts()
+end
+
+local function parseTimerText(txt)
+    if type(txt) ~= "string" then return 0 end
+    local h, m, s = txt:match("^(%d+):(%d+):(%d+)$")
+    if h then return tonumber(h) * 3600 + tonumber(m) * 60 + tonumber(s) end
+    local m2, s2 = txt:match("^(%d+):(%d+)$")
+    if m2 then return tonumber(m2) * 60 + tonumber(s2) end
+    return 0
+end
+
+function F.FormatBoostTimer(sec)
+    local t = math.max(0, math.floor(tonumber(sec) or 0))
+    if t <= 0 then return "OFF" end
+    local h = math.floor(t / 3600)
+    local m = math.floor((t % 3600) / 60)
+    local s = t % 60
+    if h > 0 then
+        return string.format("%02d:%02d:%02d", h, m, s)
+    end
+    return string.format("%02d:%02d", m, s)
+end
+
+function F.ReadBoostState()
+    local pd = State.PlayerData
+    local hasBoostInv = type(pd) == "table" and type(pd.BoostInv) == "table"
+    local hasBoostTimers = type(pd) == "table" and type(pd.Boosts) == "table"
+    State.HasDoubleCoinsPass = (type(pd) == "table" and type(pd.Gamepasses) == "table" and pd.Gamepasses.DoubleCoins == true)
+
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local lobby = pg and pg:FindFirstChild("Lobby")
+    local eventFrame = (not hasBoostInv) and findEventFrame(lobby) or nil
+    local sf3 = eventFrame and eventFrame:FindFirstChild("ShopFrame")
+    sf3 = sf3 and sf3:FindFirstChild("ShopList")
+    sf3 = sf3 and sf3:FindFirstChild("ShopFrame3")
+    if not hasBoostInv and not sf3 and lobby then
+        local mainSf = lobby:FindFirstChild("ShopFrame")
+        local mainSl = mainSf and mainSf:FindFirstChild("ShopList")
+        sf3 = mainSl and mainSl:FindFirstChild("ShopFrame3")
+    end
+
+    local mainFrames = (not hasBoostTimers) and pg and pg:FindFirstChild("MainFrames") or nil
+    local boostsHud = mainFrames and mainFrames:FindFirstChild("Boosts") or nil
+
+    for _, boostId in ipairs(BOOST_IDS) do
+        if hasBoostInv then
+            State.BoostInv[boostId] = tonumber(pd.BoostInv[boostId]) or 0
+        elseif sf3 then
+            local bf = sf3:FindFirstChild(boostId)
+            local bi = bf and bf:FindFirstChild("BoostInfo")
+            local ownLbl = bi and bi:FindFirstChild("BoostOwnAmount")
+            if ownLbl and ownLbl:IsA("TextLabel") then
+                local cleanedOwn = string.gsub(ownLbl.Text, "[,%s]", "")
+                State.BoostInv[boostId] = tonumber(cleanedOwn:match("(%d+)")) or 0
+            end
+        end
+
+        if hasBoostTimers then
+            State.BoostTimers[boostId] = tonumber(pd.Boosts[boostId]) or 0
+        elseif boostsHud then
+            local hudFrame = boostsHud:FindFirstChild(boostId)
+            local amtLbl = hudFrame and hudFrame:FindFirstChild("BoostAmount")
+            if amtLbl and amtLbl:IsA("TextLabel") then
+                State.BoostTimers[boostId] = parseTimerText(amtLbl.Text)
+            else
+                State.BoostTimers[boostId] = 0
+            end
+        end
+    end
+end
+
+local function getEventPassXPToLevelUp(lvl)
+    if lvl >= 50 then return math.huge end
+    local nextLvl = lvl + 1
+    if nextLvl <= 10 then return 500
+    elseif nextLvl <= 20 then return 1000
+    elseif nextLvl <= 30 then return 2000
+    elseif nextLvl <= 40 then return 3000
+    elseif nextLvl <= 50 then return 4000
+    end
+    return math.huge
+end
+
+local function calcEventPassLevel(xp)
+    local lvl = 0
+    local rem = math.max(0, tonumber(xp) or 0)
+    while true do
+        local req = getEventPassXPToLevelUp(lvl)
+        if req == math.huge or rem < req then break end
+        rem -= req
+        lvl += 1
+    end
+    return lvl
+end
+
+local function pushClaimCandidate(kind, key, evName, arg1, arg2, label)
+    local idx = State.ClaimCandidateCount + 1
+    State.ClaimCandidateCount = idx
+    local slot = State.ClaimCandidates[idx]
+    if not slot then
+        slot = {}
+        State.ClaimCandidates[idx] = slot
+    end
+    slot.Kind = kind
+    slot.Key = key
+    slot.Event = evName
+    slot.Arg1 = arg1
+    slot.Arg2 = arg2
+    slot.Label = label
+end
+
+function F.ScanReadyClaims()
+    State.ClaimCandidateCount = 0
+    State.ReadyCounts.BP = 0
+    State.ReadyCounts.Daily = 0
+    State.ReadyCounts.Weekly = 0
+    State.ReadyCounts.Event = 0
+
+    local pd = State.PlayerData
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local lobby = pg and pg:FindFirstChild("Lobby")
+    local eventFrame = findEventFrame(lobby)
+
+    -- 1. Battlepass (ChristmasEventPass: Tiers 1..50)
+    if type(pd) == "table" and pd.Christmas2023BattlePassXP ~= nil then
+        local curLvl = math.min(50, calcEventPassLevel(pd.Christmas2023BattlePassXP))
+        local claimed = pd.Christmas2023BattlePassClaimedRewards
+        for tier = 1, curLvl do
+            if type(claimed) ~= "table" or claimed["T" .. tier] ~= true then
+                State.ReadyCounts.BP += 1
+                pushClaimCandidate("BP", "BP:" .. tier, "ChristmasEvent_ClaimEventPassReward", tier, nil, "Pass Tier " .. tier)
+            end
+        end
+    elseif eventFrame then
+        local epf = eventFrame:FindFirstChild("EventPassFrame")
+        local ep = epf and epf:FindFirstChild("EventPass")
+        local epList = ep and ep:FindFirstChild("EventPassList")
+        if epList then
+            for tier = 1, 50 do
+                local tf = epList:FindFirstChild("Tier" .. tier)
+                local cb = tf and tf:FindFirstChild("ClaimButton")
+                local cdb = tf and tf:FindFirstChild("ClaimedButton")
+                if cb and cb:IsA("GuiObject") and cb.Visible == true and (not cdb or not cdb:IsA("GuiObject") or not cdb.Visible) then
+                    State.ReadyCounts.BP += 1
+                    pushClaimCandidate("BP", "BP:" .. tier, "ChristmasEvent_ClaimEventPassReward", tier, nil, "Pass Tier " .. tier)
+                end
+            end
+        end
+    end
+
+    -- 2. Daily & Weekly Quests
+    local questsFrame = lobby and lobby:FindFirstChild("QuestsFrame")
+    local qMain = questsFrame and questsFrame:FindFirstChild("QuestMainFrame")
+    local qInner = qMain and qMain:FindFirstChild("MainFrame")
+    local allQuests = qInner and qInner:FindFirstChild("AllQuests")
+
+    local function scanQuestBucket(category)
+        local hasData = (type(pd) == "table" and type(pd.Quests) == "table" and type(pd.Quests[category]) == "table" and type(pd.Quests[category].Quests) == "table" and next(State.QuestsMeta) ~= nil)
+        if hasData then
+            for qId, qEntry in pairs(pd.Quests[category].Quests) do
+                local qDef = State.QuestsMeta[qId]
+                local req = (type(qDef) == "table" and type(qDef.Requirements) == "table") and tonumber(qDef.Requirements[2]) or nil
+                local prog = (type(qEntry) == "table") and tonumber(qEntry[1]) or nil
+                local isClaimed = (type(qEntry) == "table") and (qEntry[2] == true)
+                if req and prog and prog >= req and not isClaimed then
+                    State.ReadyCounts[category] += 1
+                    pushClaimCandidate(category, "Q:" .. category .. ":" .. qId, "ClaimQuestReward", category, qId, category .. " " .. qId)
+                end
+            end
+        elseif allQuests then
+            local catFolder = allQuests:FindFirstChild(category)
+            if catFolder then
+                for _, qFrame in ipairs(catFolder:GetChildren()) do
+                    if qFrame:IsA("Frame") then
+                        local p = qFrame:FindFirstChild("Progress")
+                        local cb = p and p:FindFirstChild("ClaimButton")
+                        local ct = p and p:FindFirstChild("ClaimedText")
+                        if cb and cb:IsA("GuiObject") and cb.Visible == true and (not ct or not ct:IsA("GuiObject") or not ct.Visible) then
+                            State.ReadyCounts[category] += 1
+                            pushClaimCandidate(category, "Q:" .. category .. ":" .. qFrame.Name, "ClaimQuestReward", category, qFrame.Name, category .. " " .. qFrame.Name)
+                        end
+                    end
+                end
+            end
+        end
+    end
+    scanQuestBucket("Daily")
+    scanQuestBucket("Weekly")
+
+    -- 3. Christmas Event Missions (with AccountAge >= 14 gate on Locked quests)
+    local ageOk = (tonumber(LocalPlayer.AccountAge) or 0) >= 14
+    local missionsFrame = eventFrame and eventFrame:FindFirstChild("MissionsFrame")
+    local row1 = missionsFrame and missionsFrame:FindFirstChild("MissionsRow1")
+    local row2 = missionsFrame and missionsFrame:FindFirstChild("MissionsRow2")
+
+    local function isMissionLocked(qId)
+        local frame = (row1 and row1:FindFirstChild(qId)) or (row2 and row2:FindFirstChild(qId))
+        local reward = frame and frame:FindFirstChild("Reward")
+        local lockedObj = reward and reward:FindFirstChild("Locked")
+        if lockedObj and lockedObj:IsA("GuiObject") and lockedObj.Visible == true then
+            return true
+        end
+        if not ageOk and (lockedObj ~= nil or (not frame and LOCKED_EVENT_QUESTS[qId] == true)) then
+            return true
+        end
+        return false
+    end
+
+    if type(pd) == "table" and type(pd.Christmas2023Quests) == "table" and next(State.ChristmasQuestsMeta) ~= nil then
+        for qId, qEntry in pairs(pd.Christmas2023Quests) do
+            if not isMissionLocked(qId) then
+                local stepIdx = (type(qEntry) == "table") and tonumber(qEntry[1]) or nil
+                local prog = (type(qEntry) == "table") and tonumber(qEntry[2]) or nil
+                local isClaimed = (type(qEntry) == "table") and (qEntry[3] == true)
+                local qDef = State.ChristmasQuestsMeta[qId]
+                local stepDef = (type(qDef) == "table" and type(qDef.Steps) == "table" and stepIdx) and qDef.Steps[stepIdx] or nil
+                local req = (type(stepDef) == "table" and type(stepDef.Requirement) == "table") and tonumber(stepDef.Requirement[2]) or nil
+                if stepIdx and req and prog and prog >= req and not isClaimed then
+                    State.ReadyCounts.Event += 1
+                    pushClaimCandidate("Event", "EQ:" .. qId .. ":" .. tostring(stepIdx), "ChristmasEvent_ClaimEventQuestReward", qId, nil, "Event " .. qId .. " S" .. tostring(stepIdx))
+                end
+            end
+        end
+    else
+        local rows = { row1, row2 }
+        for rIdx = 1, 2 do
+            local rowObj = rows[rIdx]
+            if rowObj then
+                for _, frame in ipairs(rowObj:GetChildren()) do
+                    if frame:IsA("GuiObject") and not isMissionLocked(frame.Name) then
+                        local reward = frame:FindFirstChild("Reward")
+                        local claim = reward and reward:FindFirstChild("Claim")
+                        local claimed = reward and reward:FindFirstChild("Claimed")
+                        if claim and claim:IsA("GuiObject") and claim.Visible == true and (not claimed or not claimed:IsA("GuiObject") or not claimed.Visible) then
+                            State.ReadyCounts.Event += 1
+                            pushClaimCandidate("Event", "EQ:" .. frame.Name .. ":UI", "ChristmasEvent_ClaimEventQuestReward", frame.Name, nil, "Event " .. frame.Name)
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    State.ClaimSummaryText = string.format(
+        "Ready -> BP:%d | Daily:%d | Weekly:%d | Event:%d | Claimed:%d",
+        State.ReadyCounts.BP, State.ReadyCounts.Daily, State.ReadyCounts.Weekly, State.ReadyCounts.Event, State.ClaimCount
+    )
 end
 
 local function isInGameToggleOn(btn)
@@ -1500,15 +1897,31 @@ function F.RefreshLiftMaps()
 end
 
 function F.HookLiftsWatcher()
+    local function attachLiftsFolder(liftsFolder)
+        if not liftsFolder or State.WatchedLiftsFolder == liftsFolder then return end
+        State.WatchedLiftsFolder = liftsFolder
+        trackConn(liftsFolder.ChildAdded:Connect(function()
+            State.LiftListDirty = true
+        end))
+        trackConn(liftsFolder.ChildRemoved:Connect(function(ch)
+            State.LiftCooldowns[ch] = nil
+            State.LiftListDirty = true
+        end))
+        State.LiftListDirty = true
+    end
+
     local liftsFolder = workspace:FindFirstChild("Lifts")
-    if not liftsFolder then return end
-    trackConn(liftsFolder.ChildAdded:Connect(function()
-        State.LiftListDirty = true
-    end))
-    trackConn(liftsFolder.ChildRemoved:Connect(function(ch)
-        State.LiftCooldowns[ch] = nil
-        State.LiftListDirty = true
-    end))
+    if liftsFolder then
+        attachLiftsFolder(liftsFolder)
+        return
+    end
+
+    task.spawn(function()
+        local found = workspace:WaitForChild("Lifts", 15)
+        if found and not State.Unloaded then
+            attachLiftsFolder(found)
+        end
+    end)
 end
 
 function F.GetLiftCenterAndPart(lift)
@@ -1794,6 +2207,7 @@ function UIH.MakeCard(parent, order, titleTxt)
         h.Font = Enum.Font.GothamBold
         h.TextSize = 13
         h.TextXAlignment = Enum.TextXAlignment.Left
+        h.TextTruncate = Enum.TextTruncate.AtEnd
         h.TextColor3 = Theme.Accent
         h.Text = titleTxt
         h.Parent = card
@@ -1818,6 +2232,7 @@ function UIH.AddCustomToggle(parent, order, labelTxt, refKey, getFn, setFn)
     lbl.Font = Enum.Font.Gotham
     lbl.TextSize = 12
     lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
     lbl.TextColor3 = Theme.Text
     lbl.Text = labelTxt
     lbl.Parent = row
@@ -1865,6 +2280,7 @@ function UIH.AddCycle(parent, order, labelTxt, key, options)
     lbl.Font = Enum.Font.Gotham
     lbl.TextSize = 12
     lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
     lbl.TextColor3 = Theme.Text
     lbl.Text = labelTxt
     lbl.Parent = row
@@ -1875,6 +2291,7 @@ function UIH.AddCycle(parent, order, labelTxt, key, options)
     btn.BackgroundColor3 = Theme.Sidebar
     btn.Font = Enum.Font.GothamSemibold
     btn.TextSize = 11
+    btn.TextTruncate = Enum.TextTruncate.AtEnd
     btn.TextColor3 = Theme.Accent
     btn.Parent = row
     makeCorner(btn, 5)
@@ -1899,6 +2316,7 @@ function UIH.AddStepper(parent, order, labelTxt, key, stepVal, minVal, maxVal, f
     lbl.Font = Enum.Font.Gotham
     lbl.TextSize = 12
     lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextTruncate = Enum.TextTruncate.AtEnd
     lbl.TextColor3 = Theme.Text
     lbl.Text = labelTxt
     lbl.Parent = row
@@ -1949,6 +2367,7 @@ function UIH.AddButtonRow(parent, order, defs)
         b.BackgroundColor3 = d.Color or Theme.Sidebar
         b.Font = Enum.Font.GothamSemibold
         b.TextSize = 11
+        b.TextTruncate = Enum.TextTruncate.AtEnd
         b.TextColor3 = Theme.Text
         b.Text = d.Text
         b.Parent = row
@@ -1989,10 +2408,16 @@ local function refreshUI()
     if UI.LiftStatusLabel then
         UI.LiftStatusLabel.Text = "Lift: " .. State.LiftStatusText
     end
+    if UI.LiftSelectedLabel then
+        local rawMap = tostring(SharedConfig.SelectedLiftMap or "")
+        local dispMap = (rawMap == "ToiletHQ") and "Toilet HQ (ToiletHQ)" or (rawMap ~= "" and rawMap or "None")
+        UI.LiftSelectedLabel.Text = "Target Map: " .. dispMap
+    end
     if UI.PresentsLabel then
-        local offer = State.EventCrateOffers[1]
+        local offer = F.GetActiveCrateOffer()
         local c10 = offer and offer.Cost10 or 3000
-        UI.PresentsLabel.Text = string.format("Presents: %d  |  Bought: %d", math.floor(State.CurrentPresents), State.BuyCount)
+        UI.PresentsLabel.Text = string.format("Presents: %d  |  Crates: %d  |  Boosts: %d",
+            math.floor(State.CurrentPresents), State.BuyCount, State.BoostBuyCount)
         if UI.PresentsFill then
             UI.PresentsFill.Size = UDim2.new(math.clamp(State.CurrentPresents / c10, 0, 1), 0, 1, 0)
         end
@@ -2004,6 +2429,32 @@ local function refreshUI()
     end
     if UI.BuyStatusLabel then
         UI.BuyStatusLabel.Text = "Status: " .. State.BuyStatusText
+    end
+    if UI.BoostInvLabel then
+        local luckInv = State.BoostInv["2xLuckBoost"] or 0
+        local coinInv = State.BoostInv["2xCoinsBoost"] or 0
+        local luckT = F.FormatBoostTimer(State.BoostTimers["2xLuckBoost"])
+        local coinT = F.FormatBoostTimer(State.BoostTimers["2xCoinsBoost"])
+        local passTag = State.HasDoubleCoinsPass and " | Pass:2x" or ""
+        UI.BoostInvLabel.Text = string.format("Luck: x%d (%s) | 2xCoins: x%d (%s)%s", luckInv, luckT, coinInv, coinT, passTag)
+    end
+    if UI.BoostPricesLabel then
+        local lo = State.EventBoostOffers["2xLuckBoost"]
+        local co = State.EventBoostOffers["2xCoinsBoost"]
+        UI.BoostPricesLabel.Text = string.format("Luck[1x:%s 10x:%s] | 2xCoins[1x:%s 10x:%s]",
+            lo and lo.Cost1 and tostring(lo.Cost1) or "?",
+            lo and lo.Cost10 and tostring(lo.Cost10) or "?",
+            co and co.Cost1 and tostring(co.Cost1) or "?",
+            co and co.Cost10 and tostring(co.Cost10) or "?")
+    end
+    if UI.BoostBuyStatusLabel then
+        UI.BoostBuyStatusLabel.Text = "Boosts: " .. State.BoostBuyStatusText
+    end
+    if UI.ClaimSummaryLabel then
+        UI.ClaimSummaryLabel.Text = State.ClaimSummaryText
+    end
+    if UI.ClaimStatusLabel then
+        UI.ClaimStatusLabel.Text = "Status: " .. State.ClaimStatusText
     end
     if UI.TradeStatusLabel then
         UI.TradeStatusLabel.Text = "Trade: " .. State.TradeStatusText
@@ -2142,17 +2593,31 @@ local function buildLiftsTab(tabLifts)
     liftSt.Font = Enum.Font.Code
     liftSt.TextSize = 11
     liftSt.TextXAlignment = Enum.TextXAlignment.Left
+    liftSt.TextTruncate = Enum.TextTruncate.AtEnd
     liftSt.TextColor3 = Theme.Green
     liftSt.Text = "Lift: Idle"
     liftSt.Parent = cardCtrl
     UI.LiftStatusLabel = liftSt
 
-    UIH.AddConfigToggle(cardCtrl, 2, "Auto Teleport", "AutoJoinLift")
-    UIH.AddStepper(cardCtrl, 3, "Teleport Cooldown", "LiftTpCooldown", 1, 1, 60, "%.0fs")
-    UIH.AddConfigToggle(cardCtrl, 4, "Auto Start (Every 1s)", "AutoStartLift")
-    UIH.AddConfigToggle(cardCtrl, 5, "Solo / Avoid Occupied Lifts", "LiftSoloOnly")
+    local selLbl = Instance.new("TextLabel")
+    selLbl.LayoutOrder = 2
+    selLbl.Size = UDim2.new(1, 0, 0, 16)
+    selLbl.BackgroundTransparency = 1
+    selLbl.Font = Enum.Font.Code
+    selLbl.TextSize = 11
+    selLbl.TextXAlignment = Enum.TextXAlignment.Left
+    selLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    selLbl.TextColor3 = Theme.Accent
+    selLbl.Text = "Target Map: " .. tostring(SharedConfig.SelectedLiftMap or "")
+    selLbl.Parent = cardCtrl
+    UI.LiftSelectedLabel = selLbl
 
-    UIH.AddButtonRow(cardCtrl, 6, {
+    UIH.AddConfigToggle(cardCtrl, 3, "Auto Teleport", "AutoJoinLift")
+    UIH.AddStepper(cardCtrl, 4, "Teleport Cooldown", "LiftTpCooldown", 1, 1, 60, "%.0fs")
+    UIH.AddConfigToggle(cardCtrl, 5, "Auto Start (Every 1s)", "AutoStartLift")
+    UIH.AddConfigToggle(cardCtrl, 6, "Solo / Avoid Occupied Lifts", "LiftSoloOnly")
+
+    UIH.AddButtonRow(cardCtrl, 7, {
         { Text = "Refresh Lifts", Color = Theme.Sidebar, Callback = function()
             State.LiftListDirty = true
             refreshUI()
@@ -2163,8 +2628,8 @@ local function buildLiftsTab(tabLifts)
     local cardMaps = UIH.MakeCard(tabLifts, 2, "Available Elevators (Scroll Down for All)")
     local liftContainer = Instance.new("Frame")
     liftContainer.LayoutOrder = 1
-    liftContainer.Size = UDim2.new(1, 0, 0, 0)
-    liftContainer.AutomaticSize = Enum.AutomaticSize.Y
+    liftContainer.Size = UDim2.new(1, 0, 0, 24)
+    liftContainer.AutomaticSize = Enum.AutomaticSize.None
     liftContainer.BackgroundTransparency = 1
     liftContainer.Parent = cardMaps
     makeList(liftContainer, 5)
@@ -2175,6 +2640,7 @@ local function buildLiftsTab(tabLifts)
             if ch:IsA("GuiObject") then ch:Destroy() end
         end
         if #maps == 0 then
+            liftContainer.Size = UDim2.new(1, 0, 0, 24)
             local empty = Instance.new("TextLabel")
             empty.Size = UDim2.new(1, 0, 0, 24)
             empty.BackgroundTransparency = 1
@@ -2184,6 +2650,7 @@ local function buildLiftsTab(tabLifts)
             empty.Text = "No lifts found in workspace.Lifts"
             empty.Parent = liftContainer
             State.LiftListDirty = false
+            if UI.UpdateAllCanvases then UI.UpdateAllCanvases() end
             return
         end
 
@@ -2191,6 +2658,9 @@ local function buildLiftsTab(tabLifts)
             SharedConfig.SelectedLiftMap = maps[1]
             F.SaveSharedConfig()
         end
+
+        local rowH, gap = 30, 5
+        liftContainer.Size = UDim2.new(1, 0, 0, #maps * rowH + math.max(0, #maps - 1) * gap)
 
         for idx, mName in ipairs(maps) do
             local isSel = (mName == SharedConfig.SelectedLiftMap)
@@ -2205,15 +2675,17 @@ local function buildLiftsTab(tabLifts)
                 end
             end
 
+            local displayMap = (mName == "ToiletHQ") and "Toilet HQ" or mName
             local b = Instance.new("TextButton")
             b.LayoutOrder = idx
-            b.Size = UDim2.new(1, 0, 0, 28)
+            b.Size = UDim2.new(1, 0, 0, rowH)
             b.BackgroundColor3 = isSel and Theme.Accent or Theme.Sidebar
             b.Font = Enum.Font.GothamSemibold
             b.TextSize = 12
             b.TextXAlignment = Enum.TextXAlignment.Left
+            b.TextTruncate = Enum.TextTruncate.AtEnd
             b.TextColor3 = Theme.Text
-            b.Text = string.format("  %s%s (%d/%d Free)", isSel and "[ACTIVE] " or "", mName, freeCount, totalCount)
+            b.Text = string.format("  %s%s (%d/%d Free)", isSel and "[ACTIVE] " or "", displayMap, freeCount, totalCount)
             b.Parent = liftContainer
             makeCorner(b, 5)
             if isSel then makeStroke(b, Theme.Green, 1.3) end
@@ -2222,23 +2694,220 @@ local function buildLiftsTab(tabLifts)
                 UI.HighlightedLiftMap = mName
                 F.SaveSharedConfig()
                 UI.RefreshLiftsList()
+                refreshUI()
             end))
         end
         State.LiftListDirty = false
+        if UI.UpdateAllCanvases then UI.UpdateAllCanvases() end
     end
 end
 
+function F.TryBuyCrateOnce(isManual)
+    if #State.EventCrateOffers == 0 then
+        F.DiscoverEventCrates()
+    end
+    local offer = F.GetActiveCrateOffer()
+    if not offer then
+        State.BuyStatusText = "No event crate found"
+        return "no_offer"
+    end
+
+    local now = os.clock()
+    if not isManual and (now - State.LastBuySentAt) < Config.BuyInterval then
+        return "pacing"
+    end
+
+    local p = State.CurrentPresents
+    if p >= offer.Cost10 and offer.Buy10 then
+        State.LastBuySentAt = now
+        if fireBridgeEvent(offer.Buy10) then
+            State.BuyCount += 10
+            State.BuyStatusText = "Bought 10x " .. offer.DisplayName
+            return "bought"
+        end
+    elseif p >= offer.Cost3 and offer.Buy3 then
+        State.LastBuySentAt = now
+        if fireBridgeEvent(offer.Buy3) then
+            State.BuyCount += 3
+            State.BuyStatusText = "Bought 3x " .. offer.DisplayName
+            return "bought"
+        end
+    elseif p >= offer.Cost1 and offer.Buy1 then
+        State.LastBuySentAt = now
+        if fireBridgeEvent(offer.Buy1) then
+            State.BuyCount += 1
+            State.BuyStatusText = "Bought 1x " .. offer.DisplayName
+            return "bought"
+        end
+    else
+        State.BuyStatusText = string.format("Waiting for %d presents (have %d)", offer.Cost1, math.floor(p))
+        return "need_presents"
+    end
+    State.BuyStatusText = "Wire not ready for Crate buy"
+    return "wire_err"
+end
+
+function F.TryBuyBoost(boostId, mode, isManual)
+    local offer = State.EventBoostOffers[boostId]
+    if not offer or (not offer.Buy1 and not offer.Buy10) or (offer.Cost1 == nil and offer.Cost10 == nil) then
+        F.DiscoverEventBoosts()
+        offer = State.EventBoostOffers[boostId]
+    end
+    if not offer or (not offer.Buy1 and not offer.Buy10) then
+        State.BoostBuyStatusText = "Boost shop remotes missing"
+        return "no_remote"
+    end
+
+    local now = os.clock()
+    if not isManual and (now - State.LastBuySentAt) < Config.BuyInterval then
+        return "pacing"
+    end
+
+    local want10 = (mode == "10x > 1x" or mode == "10x Only")
+    local want1 = (mode == "10x > 1x" or mode == "1x Only")
+    if offer.Cost1 == nil and offer.Cost10 == nil then
+        if isManual and want1 and offer.Buy1 then
+            State.LastBuySentAt = now
+            if fireBridgeEvent(offer.Buy1, boostId) then
+                State.BoostBuyCount += 1
+                State.BoostBuyStatusText = "Sent 1x " .. offer.DisplayName
+                return "bought"
+            end
+        end
+        State.BoostBuyStatusText = "Boost UI prices not found (Re-Scan)"
+        return "missing_price"
+    end
+
+    local p = State.CurrentPresents
+    if want10 and offer.Buy10 and offer.Cost10 and p >= offer.Cost10 then
+        State.LastBuySentAt = now
+        if fireBridgeEvent(offer.Buy10, boostId) then
+            State.BoostBuyCount += 10
+            State.BoostBuyStatusText = "Bought 10x " .. offer.DisplayName
+            return "bought"
+        end
+    elseif want1 and offer.Buy1 and offer.Cost1 and p >= offer.Cost1 then
+        State.LastBuySentAt = now
+        if fireBridgeEvent(offer.Buy1, boostId) then
+            State.BoostBuyCount += 1
+            State.BoostBuyStatusText = "Bought 1x " .. offer.DisplayName
+            return "bought"
+        end
+    else
+        local needCost
+        if mode == "10x Only" then
+            needCost = offer.Cost10
+        elseif mode == "1x Only" then
+            needCost = offer.Cost1
+        else
+            needCost = offer.Cost1 or offer.Cost10
+        end
+        if needCost then
+            State.BoostBuyStatusText = string.format("Need %d presents for %s (have %d)", needCost, offer.DisplayName, math.floor(p))
+        else
+            State.BoostBuyStatusText = "Boost price unavailable for mode " .. tostring(mode)
+        end
+        return "need_presents"
+    end
+    State.BoostBuyStatusText = "Wire not ready for Boost buy"
+    return "wire_err"
+end
+
+function F.TryUseBoost(boostId, isManual)
+    local disp = BOOST_DISPLAY[boostId] or boostId
+    local owned = State.BoostInv[boostId] or 0
+    if owned <= 0 then
+        if isManual then State.BoostBuyStatusText = "0x " .. disp .. " in inventory" end
+        return false
+    end
+    local rem = State.BoostTimers[boostId] or 0
+    if not isManual and rem > 0 then
+        return false
+    end
+    if not resolveEventId("UseTimedBoost") then
+        if isManual then State.BoostBuyStatusText = "UseTimedBoost remote unavailable" end
+        return false
+    end
+    local now = os.clock()
+    if not isManual and ((now - State.LastBoostUseAt) < 2.0 or now < (State.BoostUseCooldowns[boostId] or 0)) then
+        return false
+    end
+    State.LastBoostUseAt = now
+    State.BoostUseCooldowns[boostId] = now + 8.0
+    if fireBridgeEvent("UseTimedBoost", boostId) then
+        State.BoostBuyStatusText = "Activated 1x " .. disp
+        return true
+    end
+    return false
+end
+
+function F.TryClaimNext(forceManual, onlyEnabled)
+    F.ScanReadyClaims()
+    if not State.WireReady then
+        State.ClaimStatusText = "Waiting for Wire..."
+        return "wire_wait"
+    end
+
+    local now = os.clock()
+    local selectedCand = nil
+    for i = 1, State.ClaimCandidateCount do
+        local cand = State.ClaimCandidates[i]
+        local allowed = (not onlyEnabled)
+            or (cand.Kind == "BP" and SharedConfig.AutoClaimBattlepass)
+            or (cand.Kind == "Daily" and SharedConfig.AutoClaimDailyQuests)
+            or (cand.Kind == "Weekly" and SharedConfig.AutoClaimWeeklyQuests)
+            or (cand.Kind == "Event" and SharedConfig.AutoClaimEventQuests)
+        if allowed and resolveEventId(cand.Event) and now >= (State.ClaimCooldowns[cand.Key] or 0) then
+            selectedCand = cand
+            break
+        end
+    end
+
+    if not selectedCand then
+        if State.ManualClaimBurst then
+            State.ManualClaimBurst = false
+            State.ClaimStatusText = (State.ClaimCandidateCount == 0) and "All ready rewards claimed!" or "Waiting cooldown..."
+        elseif not (SharedConfig.AutoClaimBattlepass or SharedConfig.AutoClaimDailyQuests or SharedConfig.AutoClaimWeeklyQuests or SharedConfig.AutoClaimEventQuests) then
+            State.ClaimStatusText = "Idle"
+        else
+            State.ClaimStatusText = (State.ClaimCandidateCount > 0) and "Waiting cooldown..." or "Watching (0 ready)"
+        end
+        return "none"
+    end
+
+    if not forceManual and (now - State.LastClaimSentAt) < Config.ClaimInterval then
+        return "pacing"
+    end
+
+    State.LastClaimSentAt = now
+    State.ClaimCooldowns[selectedCand.Key] = now + 6.0
+    local sent
+    if selectedCand.Arg2 ~= nil then
+        sent = fireBridgeEvent(selectedCand.Event, selectedCand.Arg1, selectedCand.Arg2)
+    else
+        sent = fireBridgeEvent(selectedCand.Event, selectedCand.Arg1)
+    end
+    if sent then
+        State.ClaimCount += 1
+        State.ClaimStatusText = "Claimed: " .. selectedCand.Label
+        return "claimed"
+    end
+    State.ClaimStatusText = "Claim failed (retrying)"
+    return "err"
+end
+
 local function buildBuyTab(tabBuy)
-    local cardBuy = UIH.MakeCard(tabBuy, 1, "Event Presents Auto-Buy (10 > 3 > 1)")
-    local pRow = UIH.MakeRow(cardBuy, 1, 36)
+    local cardCrates = UIH.MakeCard(tabBuy, 1, "Event Shop: Crates (Presents)")
+    local pRow = UIH.MakeRow(cardCrates, 1, 36)
     local pLbl = Instance.new("TextLabel")
     pLbl.Size = UDim2.new(1, 0, 0, 18)
     pLbl.BackgroundTransparency = 1
     pLbl.Font = Enum.Font.GothamBold
     pLbl.TextSize = 12
     pLbl.TextXAlignment = Enum.TextXAlignment.Left
+    pLbl.TextTruncate = Enum.TextTruncate.AtEnd
     pLbl.TextColor3 = Theme.Text
-    pLbl.Text = "Presents: 0  |  Bought: 0"
+    pLbl.Text = "Presents: 0  |  Crates: 0  |  Boosts: 0"
     pLbl.Parent = pRow
     UI.PresentsLabel = pLbl
 
@@ -2266,12 +2935,13 @@ local function buildBuyTab(tabBuy)
     priceLbl.Font = Enum.Font.Code
     priceLbl.TextSize = 11
     priceLbl.TextXAlignment = Enum.TextXAlignment.Left
+    priceLbl.TextTruncate = Enum.TextTruncate.AtEnd
     priceLbl.TextColor3 = Theme.SubText
     priceLbl.Text = "Detecting event crates..."
-    priceLbl.Parent = cardBuy
+    priceLbl.Parent = cardCrates
     UI.BuyPricesLabel = priceLbl
 
-    UIH.AddConfigToggle(cardBuy, 3, "Auto Buy Event Crates (10 > 3 > 1)", "AutoBuyEventCrates")
+    UIH.AddConfigToggle(cardCrates, 3, "Auto Buy Event Crates (10 > 3 > 1)", "AutoBuyEventCrates")
 
     local stLbl = Instance.new("TextLabel")
     stLbl.LayoutOrder = 4
@@ -2280,37 +2950,157 @@ local function buildBuyTab(tabBuy)
     stLbl.Font = Enum.Font.Code
     stLbl.TextSize = 11
     stLbl.TextXAlignment = Enum.TextXAlignment.Left
+    stLbl.TextTruncate = Enum.TextTruncate.AtEnd
     stLbl.TextColor3 = Theme.Green
     stLbl.Text = "Status: Idle"
-    stLbl.Parent = cardBuy
+    stLbl.Parent = cardCrates
     UI.BuyStatusLabel = stLbl
 
-    UIH.AddButtonRow(cardBuy, 5, {
-        { Text = "Re-Scan Event Shop", Color = Theme.Sidebar, Callback = function()
+    UIH.AddButtonRow(cardCrates, 5, {
+        { Text = "Re-Scan Shop", Color = Theme.Sidebar, Callback = function()
             F.InitLobbyMetadata()
-            F.DiscoverEventCrates()
+            F.DiscoverEventShop()
+            F.ReadBoostState()
             refreshUI()
         end },
-        { Text = "Buy Best Once", Color = Theme.Accent, Callback = function()
+        { Text = "Buy Crate Once", Color = Theme.Accent, Callback = function()
             F.DiscoverEventCrates()
-            local offer = State.EventCrateOffers[1]
-            if not offer then State.BuyStatusText = "No event crate remote"; refreshUI(); return end
-            local p = State.CurrentPresents
-            if p >= offer.Cost10 and offer.Buy10 then
-                fireBridgeEvent(offer.Buy10)
-                State.BuyCount += 10
-                State.BuyStatusText = "Bought 10x " .. offer.DisplayName
-            elseif p >= offer.Cost3 and offer.Buy3 then
-                fireBridgeEvent(offer.Buy3)
-                State.BuyCount += 3
-                State.BuyStatusText = "Bought 3x " .. offer.DisplayName
-            elseif p >= offer.Cost1 and offer.Buy1 then
-                fireBridgeEvent(offer.Buy1)
-                State.BuyCount += 1
-                State.BuyStatusText = "Bought 1x " .. offer.DisplayName
-            else
-                State.BuyStatusText = "Need " .. tostring(offer.Cost1) .. " presents"
-            end
+            F.TryBuyCrateOnce(true)
+            refreshUI()
+        end },
+    })
+
+    local cardBoosts = UIH.MakeCard(tabBuy, 2, "Event Shop: Luck & 2x Coins Boosts (Presents)")
+    local invLbl = Instance.new("TextLabel")
+    invLbl.LayoutOrder = 1
+    invLbl.Size = UDim2.new(1, 0, 0, 16)
+    invLbl.BackgroundTransparency = 1
+    invLbl.Font = Enum.Font.GothamBold
+    invLbl.TextSize = 11
+    invLbl.TextXAlignment = Enum.TextXAlignment.Left
+    invLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    invLbl.TextColor3 = Theme.Text
+    invLbl.Text = "Luck: x0 (OFF) | 2xCoins: x0 (OFF)"
+    invLbl.Parent = cardBoosts
+    UI.BoostInvLabel = invLbl
+
+    local bPriceLbl = Instance.new("TextLabel")
+    bPriceLbl.LayoutOrder = 2
+    bPriceLbl.Size = UDim2.new(1, 0, 0, 16)
+    bPriceLbl.BackgroundTransparency = 1
+    bPriceLbl.Font = Enum.Font.Code
+    bPriceLbl.TextSize = 11
+    bPriceLbl.TextXAlignment = Enum.TextXAlignment.Left
+    bPriceLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    bPriceLbl.TextColor3 = Theme.SubText
+    bPriceLbl.Text = "Luck[1x:? 10x:?] | 2xCoins[1x:? 10x:?]"
+    bPriceLbl.Parent = cardBoosts
+    UI.BoostPricesLabel = bPriceLbl
+
+    UIH.AddConfigToggle(cardBoosts, 3, "Auto Buy Luck Boost (Presents)", "AutoBuyLuckBoost")
+    UIH.AddConfigToggle(cardBoosts, 4, "Auto Buy 2x Coins Boost (Presents)", "AutoBuyCoinsBoost")
+    UIH.AddCycle(cardBoosts, 5, "Boost Buy Mode", "BoostBuyMode", BOOST_BUY_MODES)
+    UIH.AddConfigToggle(cardBoosts, 6, "Auto Use Luck Boost (When OFF)", "AutoUseLuckBoost")
+    UIH.AddConfigToggle(cardBoosts, 7, "Auto Use 2x Coins Boost (When OFF)", "AutoUseCoinsBoost")
+
+    local bStLbl = Instance.new("TextLabel")
+    bStLbl.LayoutOrder = 8
+    bStLbl.Size = UDim2.new(1, 0, 0, 16)
+    bStLbl.BackgroundTransparency = 1
+    bStLbl.Font = Enum.Font.Code
+    bStLbl.TextSize = 11
+    bStLbl.TextXAlignment = Enum.TextXAlignment.Left
+    bStLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    bStLbl.TextColor3 = Theme.Green
+    bStLbl.Text = "Boosts: Idle"
+    bStLbl.Parent = cardBoosts
+    UI.BoostBuyStatusLabel = bStLbl
+
+    UIH.AddButtonRow(cardBoosts, 9, {
+        { Text = "Buy 1x Luck", Color = Theme.Accent, Callback = function()
+            F.TryBuyBoost("2xLuckBoost", "1x Only", true)
+            refreshUI()
+        end },
+        { Text = "Buy 1x 2xCoins", Color = Theme.Accent, Callback = function()
+            F.TryBuyBoost("2xCoinsBoost", "1x Only", true)
+            refreshUI()
+        end },
+    })
+
+    UIH.AddButtonRow(cardBoosts, 10, {
+        { Text = "Use 1x Luck", Color = Theme.Sidebar, Callback = function()
+            F.ReadBoostState()
+            F.TryUseBoost("2xLuckBoost", true)
+            refreshUI()
+        end },
+        { Text = "Use 1x 2xCoins", Color = Theme.Sidebar, Callback = function()
+            F.ReadBoostState()
+            F.TryUseBoost("2xCoinsBoost", true)
+            refreshUI()
+        end },
+    })
+end
+
+local function buildClaimsTab(tabClaims)
+    local cardPass = UIH.MakeCard(tabClaims, 1, "Auto-Claim Battlepass (Tiers 1-50)")
+    local sumLbl = Instance.new("TextLabel")
+    sumLbl.LayoutOrder = 1
+    sumLbl.Size = UDim2.new(1, 0, 0, 16)
+    sumLbl.BackgroundTransparency = 1
+    sumLbl.Font = Enum.Font.Code
+    sumLbl.TextSize = 11
+    sumLbl.TextXAlignment = Enum.TextXAlignment.Left
+    sumLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    sumLbl.TextColor3 = Theme.Amber
+    sumLbl.Text = State.ClaimSummaryText
+    sumLbl.Parent = cardPass
+    UI.ClaimSummaryLabel = sumLbl
+
+    local stLbl = Instance.new("TextLabel")
+    stLbl.LayoutOrder = 2
+    stLbl.Size = UDim2.new(1, 0, 0, 16)
+    stLbl.BackgroundTransparency = 1
+    stLbl.Font = Enum.Font.Code
+    stLbl.TextSize = 11
+    stLbl.TextXAlignment = Enum.TextXAlignment.Left
+    stLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    stLbl.TextColor3 = Theme.Green
+    stLbl.Text = "Status: Idle"
+    stLbl.Parent = cardPass
+    UI.ClaimStatusLabel = stLbl
+
+    UIH.AddConfigToggle(cardPass, 3, "Auto-Claim Battlepass Tiers", "AutoClaimBattlepass")
+
+    local cardQuests = UIH.MakeCard(tabClaims, 2, "Auto-Claim Quests & Event Missions")
+    UIH.AddConfigToggle(cardQuests, 1, "Auto-Claim Daily Quests", "AutoClaimDailyQuests")
+    UIH.AddConfigToggle(cardQuests, 2, "Auto-Claim Weekly Quests", "AutoClaimWeeklyQuests")
+    UIH.AddConfigToggle(cardQuests, 3, "Auto-Claim Event Missions", "AutoClaimEventQuests")
+
+    local ageLbl = Instance.new("TextLabel")
+    ageLbl.LayoutOrder = 4
+    ageLbl.Size = UDim2.new(1, 0, 0, 16)
+    ageLbl.BackgroundTransparency = 1
+    ageLbl.Font = Enum.Font.Code
+    ageLbl.TextSize = 11
+    ageLbl.TextXAlignment = Enum.TextXAlignment.Left
+    ageLbl.TextTruncate = Enum.TextTruncate.AtEnd
+    local ageDays = tonumber(LocalPlayer.AccountAge) or 0
+    ageLbl.TextColor3 = (ageDays >= 14) and Theme.SubText or Theme.Amber
+    ageLbl.Text = (ageDays >= 14)
+        and string.format("AccountAge: %dd (All Event Missions unlocked)", ageDays)
+        or string.format("AccountAge: %dd (<14d: Locked Missions skipped)", ageDays)
+    ageLbl.Parent = cardQuests
+
+    UIH.AddButtonRow(cardQuests, 5, {
+        { Text = "Scan Ready", Color = Theme.Sidebar, Callback = function()
+            F.InitLobbyMetadata()
+            F.ScanReadyClaims()
+            refreshUI()
+        end },
+        { Text = "Claim All Ready", Color = Theme.Green, Callback = function()
+            table.clear(State.ClaimCooldowns)
+            State.ManualClaimBurst = true
+            F.TryClaimNext(true, false)
             refreshUI()
         end },
     })
@@ -2453,8 +3243,8 @@ local function buildTradeTab(tabTrade)
     -- Placed directly inside tabTrade (zero nested ScrollingFrame so mobile scrolls smoothly)
     local itemsContainer = Instance.new("Frame")
     itemsContainer.LayoutOrder = 3
-    itemsContainer.Size = UDim2.new(1, 0, 0, 0)
-    itemsContainer.AutomaticSize = Enum.AutomaticSize.Y
+    itemsContainer.Size = UDim2.new(1, 0, 0, 24)
+    itemsContainer.AutomaticSize = Enum.AutomaticSize.None
     itemsContainer.BackgroundTransparency = 1
     itemsContainer.Parent = cardInv
     makeList(itemsContainer, 5)
@@ -2465,6 +3255,7 @@ local function buildTradeTab(tabTrade)
             if ch:IsA("GuiObject") then ch:Destroy() end
         end
         if #list == 0 then
+            itemsContainer.Size = UDim2.new(1, 0, 0, 24)
             local empty = Instance.new("TextLabel")
             empty.Size = UDim2.new(1, 0, 0, 24)
             empty.BackgroundTransparency = 1
@@ -2474,9 +3265,11 @@ local function buildTradeTab(tabTrade)
             empty.Text = "No matching tradable items (Click Refresh Inv)"
             empty.Parent = itemsContainer
             State.TradeListDirty = false
+            if UI.UpdateAllCanvases then UI.UpdateAllCanvases() end
             return
         end
 
+        itemsContainer.Size = UDim2.new(1, 0, 0, #list * 28 + math.max(0, #list - 1) * 5)
         local curId = (UI.HighlightedTradeItem ~= "" and UI.HighlightedTradeItem) or SharedConfig.SelectedTradeCrate
         local curCat = (UI.HighlightedTradeCat ~= "" and UI.HighlightedTradeCat) or SharedConfig.SelectedTradeCategory
 
@@ -2508,6 +3301,7 @@ local function buildTradeTab(tabTrade)
             end))
         end
         State.TradeListDirty = false
+        if UI.UpdateAllCanvases then UI.UpdateAllCanvases() end
     end
 end
 
@@ -2614,6 +3408,7 @@ local function buildMacroTab(tabMacro)
             empty.Parent = macroContainer
             renderPreview()
             State.FileListDirty = false
+            if UI.UpdateAllCanvases then UI.UpdateAllCanvases() end
             return
         end
 
@@ -2632,6 +3427,7 @@ local function buildMacroTab(tabMacro)
             fb.Font = Enum.Font.GothamSemibold
             fb.TextSize = 11
             fb.TextXAlignment = Enum.TextXAlignment.Left
+            fb.TextTruncate = Enum.TextTruncate.AtEnd
             fb.TextColor3 = Theme.Text
             fb.Text = string.format("  %s%s (%d steps)", isActive and "[LOADED] " or "", mName, steps and #steps or 0)
             fb.Parent = macroContainer
@@ -2645,6 +3441,7 @@ local function buildMacroTab(tabMacro)
 
         renderPreview()
         State.FileListDirty = false
+        if UI.UpdateAllCanvases then UI.UpdateAllCanvases() end
     end
 
     local cardPre = UIH.MakeCard(tabMacro, 2, "Replay Pre-Config (Saves for Match)")
@@ -2793,13 +3590,24 @@ local function buildUI()
     leftEdge.ZIndex = 10
     leftEdge.Parent = main
 
-    local rightEdge = Instance.new("Frame")
-    rightEdge.Size = UDim2.new(0, 10, 1, -66)
-    rightEdge.Position = UDim2.new(1, -10, 0, 40)
-    rightEdge.BackgroundTransparency = 1
-    rightEdge.Active = true
-    rightEdge.ZIndex = 10
-    rightEdge.Parent = main
+    local tabPages = {}
+    local function updatePageCanvas(entry)
+        if not (entry and entry.page and entry.pList) then return end
+        local scale = math.max(uiScale.Scale, 0.01)
+        entry.page.CanvasSize = UDim2.fromOffset(0, math.ceil(entry.pList.AbsoluteContentSize.Y / scale) + 36)
+    end
+    local function updateAllCanvases()
+        for _, entry in pairs(tabPages) do
+            updatePageCanvas(entry)
+        end
+    end
+    UI.UpdateAllCanvases = function()
+        updateAllCanvases()
+        task.defer(function()
+            if not State.Unloaded then updateAllCanvases() end
+        end)
+    end
+    trackConn(uiScale:GetPropertyChangedSignal("Scale"):Connect(updateAllCanvases))
 
     local function getLayoutBounds()
         local cam = workspace.CurrentCamera
@@ -2821,18 +3629,22 @@ local function buildUI()
         local cSize, minY = getLayoutBounds()
         local availW = math.max(220, cSize.X - 8)
         local availH = math.max(160, cSize.Y - 8)
-        local newScale = math.clamp(math.min(1, availW / BASE_W, availH / BASE_H), 0.35, 1)
+        local targetW = State.Minimized and MIN_W or BASE_W
+        local targetH = State.Minimized and MIN_H or BASE_H
+        local minScale = State.Minimized and 0.75 or 0.35
+        local newScale = math.clamp(math.min(1, availW / targetW, availH / targetH), minScale, 1)
         uiScale.Scale = newScale
 
         if centerFirstTime then
-            local cx = math.floor((cSize.X - BASE_W * newScale) * 0.5)
-            local cy = math.floor(minY + (availH - BASE_H * newScale) * 0.5)
+            local cx = math.floor((cSize.X - targetW * newScale) * 0.5)
+            local cy = math.floor(minY + (availH - targetH * newScale) * 0.5)
             local fx, fy = clampPosition(cx, cy)
             main.Position = UDim2.fromOffset(fx, fy)
         else
             local fx, fy = clampPosition(main.Position.X.Offset, main.Position.Y.Offset)
             main.Position = UDim2.fromOffset(fx, fy)
         end
+        updateAllCanvases()
     end
 
     local function bindViewportListener()
@@ -2871,7 +3683,6 @@ local function buildUI()
         body.Visible = not State.Minimized
         statusBar.Visible = not State.Minimized
         leftEdge.Visible = not State.Minimized
-        rightEdge.Visible = not State.Minimized
         minBtn.Text = State.Minimized and "Open" or "Min"
         main.Size = UDim2.fromOffset(State.Minimized and MIN_W or BASE_W, State.Minimized and MIN_H or BASE_H)
         updateResponsiveLayout(false)
@@ -2881,7 +3692,8 @@ local function buildUI()
     local function bindDragHandle(guiObj)
         trackConn(guiObj.InputBegan:Connect(function(inp)
             if activeDragInput then return end
-            if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            if inp.UserInputType == Enum.UserInputType.MouseButton1
+                or (inp.UserInputType == Enum.UserInputType.Touch and inp.UserInputState == Enum.UserInputState.Begin) then
                 activeDragInput = inp
                 dragStart = inp.Position
                 startPos = main.Position
@@ -2891,10 +3703,13 @@ local function buildUI()
     bindDragHandle(top)
     bindDragHandle(statusBar)
     bindDragHandle(leftEdge)
-    bindDragHandle(rightEdge)
 
     trackConn(UserInputService.InputChanged:Connect(function(inp)
         if not activeDragInput then return end
+        if inp == activeDragInput and inp.UserInputState == Enum.UserInputState.Cancel then
+            activeDragInput = nil
+            return
+        end
         local isMouseDrag = (activeDragInput.UserInputType == Enum.UserInputType.MouseButton1 and inp.UserInputType == Enum.UserInputType.MouseMovement)
         local isTouchDrag = (activeDragInput.UserInputType == Enum.UserInputType.Touch and inp == activeDragInput)
         if isMouseDrag or isTouchDrag then
@@ -2906,9 +3721,14 @@ local function buildUI()
 
     trackConn(UserInputService.InputEnded:Connect(function(inp)
         if not activeDragInput then return end
-        if inp == activeDragInput or (activeDragInput.UserInputType == Enum.UserInputType.MouseButton1 and inp.UserInputType == Enum.UserInputType.MouseButton1) then
+        if inp == activeDragInput or inp.UserInputState == Enum.UserInputState.Cancel
+            or (activeDragInput.UserInputType == Enum.UserInputType.MouseButton1 and inp.UserInputType == Enum.UserInputType.MouseButton1) then
             activeDragInput = nil
         end
+    end))
+
+    trackConn(UserInputService.WindowFocusReleased:Connect(function()
+        activeDragInput = nil
     end))
 
     trackConn(UserInputService.InputBegan:Connect(function(inp, gp)
@@ -2924,7 +3744,7 @@ local function buildUI()
     side.Active = true
     side.Parent = body
     makePad(side, 8, 8, 8, 8)
-    makeList(side, 6)
+    makeList(side, 5)
     bindDragHandle(side)
 
     local content = Instance.new("Frame")
@@ -2937,12 +3757,19 @@ local function buildUI()
     local function selectTab(name)
         for k, p in pairs(tabs) do p.Visible = (k == name) end
         for k, b in pairs(tabButtons) do b.BackgroundColor3 = (k == name) and Theme.Accent or Theme.Card end
+        local entry = tabPages[name]
+        if entry then
+            updatePageCanvas(entry)
+            task.defer(function()
+                if not State.Unloaded then updatePageCanvas(entry) end
+            end)
+        end
     end
 
     local function createTab(name, order)
         local btn = Instance.new("TextButton")
         btn.LayoutOrder = order
-        btn.Size = UDim2.new(1, 0, 0, 34)
+        btn.Size = UDim2.new(1, 0, 0, 32)
         btn.BackgroundColor3 = Theme.Card
         btn.Font = Enum.Font.GothamSemibold
         btn.TextSize = 12
@@ -2956,16 +3783,20 @@ local function buildUI()
         page.Size = UDim2.fromScale(1, 1)
         page.BackgroundTransparency = 1
         page.BorderSizePixel = 0
-        page.ScrollBarThickness = 7
+        page.ScrollBarThickness = 9
+        page.ScrollBarImageColor3 = Theme.Accent
+        page.ScrollBarImageTransparency = 0.2
         page.ScrollingDirection = Enum.ScrollingDirection.Y
         page.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
         page.CanvasSize = UDim2.fromOffset(0, 0)
         page.Visible = false
         page.Parent = content
-        makePad(page, 10, 14, 8, 16)
+        makePad(page, 10, 16, 8, 16)
         local pList = makeList(page, 8)
+        local entry = { page = page, pList = pList }
+        tabPages[name] = entry
         trackConn(pList:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()
-            page.CanvasSize = UDim2.fromOffset(0, pList.AbsoluteContentSize.Y + 32)
+            updatePageCanvas(entry)
         end))
 
         tabs[name] = page
@@ -2976,9 +3807,10 @@ local function buildUI()
     buildSummonTab(createTab("Summon", 1))
     buildLiftsTab(createTab("Lifts", 2))
     buildBuyTab(createTab("Buy", 3))
-    buildTradeTab(createTab("Trade", 4))
-    buildMacroTab(createTab("Macro", 5))
-    buildMatchTab(createTab("Match", 6))
+    buildClaimsTab(createTab("Claims", 4))
+    buildTradeTab(createTab("Trade", 5))
+    buildMacroTab(createTab("Macro", 6))
+    buildMatchTab(createTab("Match", 7))
 
     selectTab("Summon")
     updateResponsiveLayout(true)
@@ -2991,8 +3823,20 @@ local function buildUI()
 end
 
 -- ============================================================================
--- 7. AUTOMATION PROCESSORS (SUMMON, LIFTS, BUY, TRADE)
+-- 7. AUTOMATION PROCESSORS (SUMMON, LIFTS, BUY, CLAIMS, TRADE)
 -- ============================================================================
+local function checkWireReady()
+    if State.WireReady then return true end
+    local s1, s10 = resolveEventId("Summon1"), resolveEventId("Summon10")
+    if s1 and s10 then
+        State.WireReady = true
+        State.WireStatus = "Wire OK (" .. s1 .. "/" .. s10 .. ")"
+        F.DiscoverEventShop()
+        return true
+    end
+    return false
+end
+
 local function decideSummonAction(coins)
     local want900 = State.Check900
     local want100 = State.Check100
@@ -3013,15 +3857,9 @@ end
 
 local function processSummonTick()
     if State.Unloaded then return end
-    if not State.WireReady then
-        local s1, s10 = resolveEventId("Summon1"), resolveEventId("Summon10")
-        if s1 and s10 then
-            State.WireReady = true
-            State.WireStatus = "Wire OK (" .. s1 .. "/" .. s10 .. ")"
-        else
-            State.StatusText = "Waiting for Summon IDs"
-            return
-        end
+    if not checkWireReady() then
+        State.StatusText = "Waiting for Summon IDs"
+        return
     end
 
     local eventName, statusMsg = decideSummonAction(State.CurrentCoins)
@@ -3152,44 +3990,61 @@ local function processLiftTick()
 end
 
 local function processBuyTick()
-    if State.Unloaded or not SharedConfig.AutoBuyEventCrates then
-        if not SharedConfig.AutoBuyEventCrates then State.BuyStatusText = "Idle" end
-        return
+    if State.Unloaded then return end
+
+    if not SharedConfig.AutoBuyEventCrates then
+        State.BuyStatusText = "Idle"
+    end
+    if not (SharedConfig.AutoBuyLuckBoost or SharedConfig.AutoBuyCoinsBoost or SharedConfig.AutoUseLuckBoost or SharedConfig.AutoUseCoinsBoost) then
+        State.BoostBuyStatusText = "Idle"
     end
 
-    if #State.EventCrateOffers == 0 then
-        F.DiscoverEventCrates()
+    if SharedConfig.AutoUseLuckBoost then
+        F.TryUseBoost("2xLuckBoost", false)
     end
-    local offer = State.EventCrateOffers[1]
-    if not offer then
-        State.BuyStatusText = "No event crate found"
+    if SharedConfig.AutoUseCoinsBoost then
+        F.TryUseBoost("2xCoinsBoost", false)
+    end
+
+    if not (SharedConfig.AutoBuyEventCrates or SharedConfig.AutoBuyLuckBoost or SharedConfig.AutoBuyCoinsBoost) then
         return
     end
 
     local now = os.clock()
     if (now - State.LastBuySentAt) < Config.BuyInterval then return end
 
-    local p = State.CurrentPresents
-    if p >= offer.Cost10 and offer.Buy10 then
-        State.LastBuySentAt = now
-        if fireBridgeEvent(offer.Buy10) then
-            State.BuyCount += 10
-            State.BuyStatusText = "Bought 10x " .. offer.DisplayName
+    for offset = 1, #BUY_ROTATE_TARGETS do
+        local idx = ((State.BuyRotateIdx + offset - 1) % #BUY_ROTATE_TARGETS) + 1
+        local target = BUY_ROTATE_TARGETS[idx]
+        if target == "Crate" and SharedConfig.AutoBuyEventCrates then
+            if F.TryBuyCrateOnce(false) == "bought" then
+                State.BuyRotateIdx = idx
+                break
+            end
+        elseif target == "2xLuckBoost" and SharedConfig.AutoBuyLuckBoost then
+            if F.TryBuyBoost("2xLuckBoost", SharedConfig.BoostBuyMode, false) == "bought" then
+                State.BuyRotateIdx = idx
+                break
+            end
+        elseif target == "2xCoinsBoost" and SharedConfig.AutoBuyCoinsBoost then
+            if F.TryBuyBoost("2xCoinsBoost", SharedConfig.BoostBuyMode, false) == "bought" then
+                State.BuyRotateIdx = idx
+                break
+            end
         end
-    elseif p >= offer.Cost3 and offer.Buy3 then
-        State.LastBuySentAt = now
-        if fireBridgeEvent(offer.Buy3) then
-            State.BuyCount += 3
-            State.BuyStatusText = "Bought 3x " .. offer.DisplayName
-        end
-    elseif p >= offer.Cost1 and offer.Buy1 then
-        State.LastBuySentAt = now
-        if fireBridgeEvent(offer.Buy1) then
-            State.BuyCount += 1
-            State.BuyStatusText = "Bought 1x " .. offer.DisplayName
-        end
+    end
+end
+
+local function processClaimTick()
+    if State.Unloaded then return end
+    if State.ManualClaimBurst then
+        F.TryClaimNext(false, false)
+        return
+    end
+    if SharedConfig.AutoClaimBattlepass or SharedConfig.AutoClaimDailyQuests or SharedConfig.AutoClaimWeeklyQuests or SharedConfig.AutoClaimEventQuests then
+        F.TryClaimNext(false, true)
     else
-        State.BuyStatusText = string.format("Waiting for %d presents (have %d)", offer.Cost1, math.floor(p))
+        State.ClaimStatusText = "Idle"
     end
 end
 
@@ -3230,10 +4085,12 @@ F.RefreshLiftMaps()
 F.HookLiftsWatcher()
 buildUI()
 initNetworkWire()
-F.DiscoverEventCrates()
+F.DiscoverEventShop()
 bindGameAutoSellUI()
 State.CurrentCoins = readCoins()
 State.CurrentPresents = readPresents()
+F.ReadBoostState()
+F.ScanReadyClaims()
 State.FileListDirty = true
 State.LiftListDirty = true
 State.TradeListDirty = true
@@ -3246,12 +4103,19 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     LoopTimers.SummonElapsed += dt
     LoopTimers.LiftElapsed += dt
     LoopTimers.BuyElapsed += dt
+    LoopTimers.ClaimElapsed += dt
     LoopTimers.TradeElapsed += dt
 
     if LoopTimers.SyncElapsed >= Config.SyncInterval then
         LoopTimers.SyncElapsed = 0
+        checkWireReady()
+        if State.WireReady and State.PlayerData == nil and not State.FetchingReplica and (os.clock() - State.LastReplicaFetchAt) >= 8.0 then
+            task.spawn(fetchPlayerReplica)
+        end
         State.CurrentCoins = readCoins()
         State.CurrentPresents = readPresents()
+        F.ReadBoostState()
+        F.ScanReadyClaims()
         if next(GameSyncHooks) == nil then
             bindGameAutoSellUI()
         end
@@ -3274,6 +4138,11 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     if LoopTimers.BuyElapsed >= 0.45 then
         LoopTimers.BuyElapsed = 0
         processBuyTick()
+    end
+
+    if LoopTimers.ClaimElapsed >= 0.30 then
+        LoopTimers.ClaimElapsed = 0
+        processClaimTick()
     end
 
     if LoopTimers.TradeElapsed >= 0.20 then
