@@ -518,7 +518,7 @@ local DIFFICULTIES = { "Easy", "Medium", "Hard", "Nightmare", "Endless", "Hallow
 local TIMING_MODES = { "From Macro", "Full", "Only Sell", "Cash Only" }
 local END_ACTIONS  = { "PlayAgain", "Lobby", "None" }
 
-local BASE_W, BASE_H = 590, 410
+local BASE_W, BASE_H = 560, 370
 local MIN_W, MIN_H   = 260, 40
 
 local ROOT_FOLDER      = "LegacyTTD_Macro"
@@ -2724,7 +2724,7 @@ local function buildUI()
 
     local main = Instance.new("Frame")
     main.Size = UDim2.fromOffset(BASE_W, BASE_H)
-    main.Position = UDim2.fromOffset(20, 70)
+    main.Position = UDim2.fromOffset(10, 6)
     main.BackgroundColor3 = Theme.Bg
     main.BorderSizePixel = 0
     main.Active = true
@@ -2805,25 +2805,23 @@ local function buildUI()
         local cam = workspace.CurrentCamera
         local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
         local cSize = (sg.AbsoluteSize.X >= 10 and sg.AbsoluteSize.Y >= 10) and sg.AbsoluteSize or vp
-        local topInset = GuiService:GetGuiInset().Y
-        local minY = math.max(6, topInset - sg.AbsolutePosition.Y + 6)
-        return cSize, minY
+        return cSize, 0
     end
 
     local function clampPosition(rawX, rawY)
         local cSize, minY = getLayoutBounds()
         local w = (State.Minimized and MIN_W or BASE_W) * uiScale.Scale
         local h = (State.Minimized and MIN_H or BASE_H) * uiScale.Scale
-        local maxX = math.max(6, cSize.X - w - 6)
-        local maxY = math.max(minY, cSize.Y - h - 6)
-        return math.clamp(rawX, 6, maxX), math.clamp(rawY, minY, maxY)
+        local maxX = math.max(0, cSize.X - math.min(w, cSize.X))
+        local maxY = math.max(minY, cSize.Y - math.min(h, cSize.Y))
+        return math.clamp(rawX, 0, maxX), math.clamp(rawY, minY, maxY)
     end
 
     local function updateResponsiveLayout(centerFirstTime)
         local cSize, minY = getLayoutBounds()
-        local availW = math.max(240, cSize.X - 12)
-        local availH = math.max(180, cSize.Y - minY - 6)
-        local newScale = math.clamp(math.min(1, availW / BASE_W, availH / BASE_H), 0.54, 1)
+        local availW = math.max(220, cSize.X - 8)
+        local availH = math.max(160, cSize.Y - 8)
+        local newScale = math.clamp(math.min(1, availW / BASE_W, availH / BASE_H), 0.35, 1)
         uiScale.Scale = newScale
 
         if centerFirstTime then
