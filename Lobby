@@ -1,3 +1,4 @@
+
 if not game:IsLoaded() then
     game.Loaded:Wait()
 end
@@ -7,6 +8,10 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService        = game:GetService("RunService")
 local UserInputService  = game:GetService("UserInputService")
 local VirtualUser       = game:GetService("VirtualUser")
+local HttpService       = game:GetService("HttpService")
+local GuiService        = game:GetService("GuiService")
+local okCore, CoreGui   = pcall(function() return game:GetService("CoreGui") end)
+if not okCore then CoreGui = nil end
 
 local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
 local ENV = (type(getgenv) == "function" and getgenv()) or _G
@@ -480,19 +485,14 @@ local Hash = (function()
 end)()
 
 -- ============================================================================
--- 2. STATE, SHARED CONFIG, THEME & SINGLETON SETUP
+-- 2. STATE, SHARED CONFIG, THEME & FILESYSTEM
 -- ============================================================================
-local HttpService  = game:GetService("HttpService")
-local GuiService   = game:GetService("GuiService")
-local okCore, CoreGui = pcall(function() return game:GetService("CoreGui") end)
-if not okCore then CoreGui = nil end
-
 local RARITY_KEYS  = { "Basic", "Uncommon", "Rare", "Epic", "Legendary" }
 local DIFFICULTIES = { "Easy", "Medium", "Hard", "Nightmare", "Endless", "Halloween", "Thanksgiving" }
 local TIMING_MODES = { "From Macro", "Full", "Only Sell", "Cash Only" }
 local END_ACTIONS  = { "PlayAgain", "Lobby", "None" }
 
-local BASE_W, BASE_H = 540, 340
+local BASE_W, BASE_H = 540, 355
 local MIN_W, MIN_H   = 250, 38
 
 local ROOT_FOLDER      = "LegacyTTD_Macro"
@@ -505,6 +505,7 @@ local Config = {
     Cost1x = 100,
     SummonInterval = 0.75,
     SyncInterval = 0.45,
+    BuyInterval = 0.85,
 }
 
 local DefaultSharedConfig = {
@@ -531,6 +532,15 @@ local DefaultSharedConfig = {
     AutoSellRare = false,
     AutoSellEpic = false,
     AutoSellLegendary = false,
+    SelectedLiftMap = "NorthPole",
+    AutoJoinLift = false,
+    AutoStartLift = false,
+    LiftSoloOnly = true,
+    AutoBuyEventCrates = false,
+    SelectedEventCrate = "",
+    SelectedTradeCrate = "SantaCrate",
+    TradeAutoAddAmount = 10,
+    TradeAutoAddEnabled = false,
 }
 
 local SharedConfig = table.clone(DefaultSharedConfig)
@@ -555,12 +565,18 @@ local State = {
     Check100 = false,
     AntiAFK = true,
     CurrentCoins = 0,
+    CurrentPresents = 0,
+    PresentCurrencyId = nil,
     SummonCount = 0,
+    BuyCount = 0,
     LastUnitText = "",
     WireReady = false,
     WireStatus = "Connecting Wire...",
     StatusText = "Idle",
     SyncText = "Game UI Sync: Waiting...",
+    LiftStatusText = "Idle",
+    BuyStatusText = "Idle",
+    TradeStatusText = "Waiting for Trade...",
     AutoSell = {
         Basic = false,
         Uncommon = false,
@@ -578,17 +594,44 @@ local State = {
     HashCacheTime = -1,
     OutboundQueue = {},
     InboundHandlers = {},
+    PendingFuncCalls = {},
     CurrentCharacter = LocalPlayer.Character,
     LastSummonSentAt = 0,
     LastSummonConfirmedAt = 0,
+    LastBuySentAt = 0,
     FileListDirty = true,
+    LiftListDirty = true,
+    TradeListDirty = true,
     MacroStepCache = {},
     MacroList = {},
+    CrateDatas = {},
+    CratesMeta = {},
+    CurrenciesMeta = {},
+    PlayerData = nil,
+    EventCrateOffers = {},
+    LiftMaps = {},
+    InElevator = false,
+    CurrentLiftId = nil,
+    CurrentLiftMap = nil,
+    CurrentLiftPlayers = 0,
+    LastTriedLift = nil,
+    LastLiftTpAt = 0,
+    LastStartSentAt = 0,
+    LiftCooldowns = {},
+    ActiveTradeFolder = nil,
+    ActiveTradeSide = nil,
+    ActiveTradePartner = "",
+    TradeSessionAdded = 0,
+    TradeSessionDone = false,
+    TradeAddingBusy = false,
 }
 
 local LoopTimers = {
     SummonElapsed = 0,
     SyncElapsed = 0,
+    LiftElapsed = 0,
+    BuyElapsed = 0,
+    TradeElapsed = 0,
 }
 
 local Connections = {}
@@ -598,7 +641,10 @@ local UIH = {}
 local UI = {
     ToggleRefreshers = {},
     SuppressNoSkipSignal = false,
+    SuppressTradeBox = false,
     HighlightedMacro = "",
+    HighlightedLiftMap = "",
+    HighlightedTradeCrate = "",
 }
 
 local function trackConn(conn)
@@ -648,7 +694,19 @@ function F.SaveSharedConfig()
     pcall(function()
         if writefile then
             F.EnsureFolders()
-            writefile(CONFIG_FILE, HttpService:JSONEncode(SharedConfig))
+            local out = {}
+            if isfile and readfile and isfile(CONFIG_FILE) then
+                local ok, existing = pcall(HttpService.JSONDecode, HttpService, readfile(CONFIG_FILE))
+                if ok and type(existing) == "table" then
+                    for k, v in pairs(existing) do
+                        out[k] = v
+                    end
+                end
+            end
+            for k, v in pairs(SharedConfig) do
+                out[k] = v
+            end
+            writefile(CONFIG_FILE, HttpService:JSONEncode(out))
             if SharedConfig.SyncNoSkipMultiAcc then
                 writefile(SHARED_SKIP_FILE, tostring(SharedConfig.NoSkipWaves or ""))
             end
@@ -683,6 +741,8 @@ function F.LoadSharedConfig()
         State.AutoSell[key] = SharedConfig["AutoSell" .. key] == true
     end
     UI.HighlightedMacro = tostring(SharedConfig.SelectedMacro or "")
+    UI.HighlightedLiftMap = tostring(SharedConfig.SelectedLiftMap or "")
+    UI.HighlightedTradeCrate = tostring(SharedConfig.SelectedTradeCrate or "")
 end
 
 function F.SanitizeName(name)
@@ -751,8 +811,38 @@ function F.DeleteMacroFile(name)
     State.StatusText = "Deleted macro: " .. clean
 end
 
+function F.InitLobbyMetadata()
+    local deps = ReplicatedStorage:FindFirstChild("FrameworkDependencies")
+    if not deps then return end
+    for _, folder in ipairs(deps:GetChildren()) do
+        local cMod = folder:FindFirstChild("CrateDatas")
+        local curMod = folder:FindFirstChild("Currencies")
+        local crMeta = folder:FindFirstChild("Crates")
+        if cMod and cMod:IsA("ModuleScript") then
+            local ok, res = pcall(require, cMod)
+            if ok and type(res) == "table" then State.CrateDatas = res end
+        end
+        if curMod and curMod:IsA("ModuleScript") then
+            local ok, res = pcall(require, curMod)
+            if ok and type(res) == "table" then State.CurrenciesMeta = res end
+        end
+        if crMeta and crMeta:IsA("ModuleScript") then
+            local ok, res = pcall(require, crMeta)
+            if ok and type(res) == "table" then State.CratesMeta = res end
+        end
+    end
+
+    for curId, info in pairs(State.CurrenciesMeta) do
+        local disp = type(info) == "table" and string.lower(tostring(info.Display or "")) or ""
+        if disp == "presents" or string.find(string.lower(curId), "present", 1, true) then
+            State.PresentCurrencyId = curId
+            break
+        end
+    end
+end
+
 -- ============================================================================
--- 3. DIRECT BRIDGENET2 + HASH WIRE
+-- 3. DIRECT BRIDGENET2 + HASH WIRE (EVENTS + SAFE FUNCS + REPLICA)
 -- ============================================================================
 local function letterToNumber(ch)
     local num = tonumber(ch)
@@ -763,9 +853,7 @@ end
 
 local function getHashedEventName(eventName, mode)
     local guidObj, timeObj = State.MatchGuidObj, State.GameTimeValObj
-    if not (guidObj and timeObj) then
-        return nil
-    end
+    if not (guidObj and timeObj) then return nil end
 
     local guid = tostring(guidObj.Value)
     local gt = tonumber(timeObj.Value) or 1
@@ -776,9 +864,7 @@ local function getHashedEventName(eventName, mode)
     end
 
     local cacheKey = tostring(mode) .. ":" .. tostring(eventName)
-    if State.HashCache[cacheKey] then
-        return State.HashCache[cacheKey]
-    end
+    if State.HashCache[cacheKey] then return State.HashCache[cacheKey] end
 
     local sub1 = string.sub(guid, gt, gt)
     local idx2 = math.clamp(gt + 3, 1, 32)
@@ -808,13 +894,9 @@ local function getHashedEventName(eventName, mode)
 
     local n1 = letterToNumber(sub1)
     local digest
-    if n1 > 15 then
-        digest = Hash.sha3_224(formatted)
-    elseif n1 > 6 then
-        digest = Hash.sha512_224(formatted)
-    else
-        digest = Hash.sha512_256(formatted)
-    end
+    if n1 > 15 then digest = Hash.sha3_224(formatted)
+    elseif n1 > 6 then digest = Hash.sha512_224(formatted)
+    else digest = Hash.sha512_256(formatted) end
 
     local full = prefix .. digest
     State.HashCache[cacheKey] = full
@@ -834,9 +916,7 @@ local function unpackArgs(tbl)
     if type(tbl) ~= "table" then return end
     local nilId, n = State.NilIdentifier, 0
     for k in pairs(tbl) do
-        if type(k) == "number" and k > n then
-            n = k
-        end
+        if type(k) == "number" and k > n then n = k end
     end
     local copy = {}
     for i = 1, n do
@@ -845,39 +925,31 @@ local function unpackArgs(tbl)
     return table.unpack(copy, 1, n)
 end
 
-local function resolveEventId(eventName)
-    if not State.IdStorage then
-        return nil
-    end
-    local hashed = getHashedEventName("Event-" .. eventName, "Event")
-    if not hashed then
-        return nil
-    end
+local function resolveBridgeId(rawName, mode)
+    if not State.IdStorage then return nil end
+    local hashed = getHashedEventName(rawName, mode)
+    if not hashed then return nil end
     local strVal = State.IdStorage:FindFirstChild(hashed)
-    if strVal and strVal:IsA("StringValue") then
-        return strVal.Value
-    end
+    if strVal and strVal:IsA("StringValue") then return strVal.Value end
     return nil
 end
 
+local function resolveEventId(eventName)
+    return resolveBridgeId("Event-" .. eventName, "Event")
+end
+
 local function fireBridgeEvent(eventName, ...)
-    if not State.DataRemote then
-        return false
-    end
+    if not State.DataRemote then return false end
     local id = resolveEventId(eventName)
-    if not id then
-        return false
-    end
+    if not id then return false end
     table.insert(State.OutboundQueue, packArgs(...))
     table.insert(State.OutboundQueue, id)
     return true
 end
 
-local function bindInboundEvent(eventName, callback)
-    local hashed = getHashedEventName("Event-" .. eventName, "Event")
-    if not (hashed and State.IdStorage) then
-        return
-    end
+local function bindInboundRaw(rawName, mode, callback)
+    local hashed = getHashedEventName(rawName, mode)
+    if not (hashed and State.IdStorage) then return end
     local function attach(child)
         if child and child.Name == hashed and child:IsA("StringValue") then
             State.InboundHandlers[child.Value] = State.InboundHandlers[child.Value] or {}
@@ -885,10 +957,92 @@ local function bindInboundEvent(eventName, callback)
         end
     end
     local existing = State.IdStorage:FindFirstChild(hashed)
-    if existing then
-        attach(existing)
-    end
+    if existing then attach(existing) end
     trackConn(State.IdStorage.ChildAdded:Connect(attach))
+end
+
+local function bindInboundEvent(eventName, callback)
+    bindInboundRaw("Event-" .. eventName, "Event", callback)
+end
+
+local function invokeBridgeFunc(funcName, timeoutSec, ...)
+    if not State.DataRemote then return false end
+    local sendId = resolveBridgeId("Func-" .. funcName .. "-Send", "FuncSend")
+    local recvId = resolveBridgeId("Func-" .. funcName .. "-Recv", "FuncRecieve")
+    if not (sendId and recvId) then return false end
+
+    if not State.InboundHandlers[recvId] then
+        bindInboundRaw("Func-" .. funcName .. "-Recv", "FuncRecieve", function(respHex, ...)
+            local slot = respHex and State.PendingFuncCalls[respHex]
+            if slot then
+                slot.Results = table.pack(...)
+                slot.Done = true
+            end
+        end)
+    end
+
+    local reqHex = string.gsub(HttpService:GenerateGUID(false), "-", "")
+    local pending = { Done = false, Results = nil }
+    State.PendingFuncCalls[reqHex] = pending
+
+    table.insert(State.OutboundQueue, packArgs(reqHex, ...))
+    table.insert(State.OutboundQueue, sendId)
+
+    local deadline = os.clock() + (timeoutSec or 4.0)
+    while not pending.Done and os.clock() < deadline and not State.Unloaded do
+        task.wait(0.05)
+    end
+    State.PendingFuncCalls[reqHex] = nil
+
+    if pending.Done and pending.Results then
+        return true, table.unpack(pending.Results, 1, pending.Results.n)
+    end
+    return false
+end
+
+local function parseTradeFolder(tradeObj)
+    if not (tradeObj and tradeObj.Parent) then return end
+    local p1 = tradeObj:FindFirstChild("Player1")
+    local p2 = tradeObj:FindFirstChild("Player2")
+    local mySide, otherPlayer = nil, nil
+    if p1 and p1.Value == LocalPlayer then
+        mySide = "Player1"
+        otherPlayer = p2 and p2.Value
+    elseif p2 and p2.Value == LocalPlayer then
+        mySide = "Player2"
+        otherPlayer = p1 and p1.Value
+    end
+    if not mySide then return end
+
+    if State.ActiveTradeFolder ~= tradeObj then
+        State.ActiveTradeFolder = tradeObj
+        State.ActiveTradeSide = mySide
+        State.ActiveTradePartner = otherPlayer and otherPlayer.Name or "Player"
+        State.TradeSessionAdded = 0
+        State.TradeSessionDone = false
+        State.TradeStatusText = "In Trade with @" .. State.ActiveTradePartner
+    end
+end
+
+local function fetchPlayerReplica()
+    local targetName = "PlayerData-" .. tostring(LocalPlayer.UserId)
+    local ok, replicas = invokeBridgeFunc("GetActiveReplicas", 4.0)
+    if ok and type(replicas) == "table" then
+        for _, entry in pairs(replicas) do
+            if type(entry) == "table" and entry[3] == targetName and type(entry[1]) == "table" then
+                State.PlayerData = entry[1]
+                State.TradeListDirty = true
+                return true
+            end
+        end
+    end
+    local ok2, single = invokeBridgeFunc("RequestReplica", 3.0, targetName)
+    if ok2 and type(single) == "table" and type(single[1]) == "table" then
+        State.PlayerData = single[1]
+        State.TradeListDirty = true
+        return true
+    end
+    return false
 end
 
 local function initNetworkWire()
@@ -904,14 +1058,10 @@ local function initNetworkWire()
     end
 
     local nilObj = State.IdStorage:WaitForChild("NilIdentifier", 10)
-    if nilObj and nilObj:IsA("StringValue") then
-        State.NilIdentifier = nilObj.Value
-    end
+    if nilObj and nilObj:IsA("StringValue") then State.NilIdentifier = nilObj.Value end
 
     trackConn(RunService.PostSimulation:Connect(function()
-        if State.Unloaded then
-            return
-        end
+        if State.Unloaded then return end
         local q = State.OutboundQueue
         if #q > 0 and State.DataRemote then
             local batch = table.clone(q)
@@ -921,9 +1071,7 @@ local function initNetworkWire()
     end))
 
     trackConn(State.DataRemote.OnClientEvent:Connect(function(packetMap)
-        if State.Unloaded or type(packetMap) ~= "table" then
-            return
-        end
+        if State.Unloaded or type(packetMap) ~= "table" then return end
         for idChar, payloads in pairs(packetMap) do
             local handlers = State.InboundHandlers[idChar]
             if handlers and type(payloads) == "table" then
@@ -951,6 +1099,86 @@ local function initNetworkWire()
         State.StatusText = "Summoned 10x (Last: " .. State.LastUnitText .. ")"
     end)
 
+    -- Exact QueueLeaderChanged listener from QueueScript
+    bindInboundEvent("QueueLeaderChanged", function(liftId, mapId, curPlayers, _, leaderPlayer)
+        if leaderPlayer == LocalPlayer then
+            State.InElevator = true
+            State.CurrentLiftId = tostring(liftId)
+            State.CurrentLiftMap = tostring(mapId or "")
+            State.CurrentLiftPlayers = tonumber(curPlayers) or 1
+            State.LiftStatusText = string.format("In Lift (%s %d) - Ready", State.CurrentLiftMap, State.CurrentLiftPlayers)
+        else
+            if State.CurrentLiftId == tostring(liftId) then
+                State.InElevator = false
+                State.CurrentLiftId = nil
+                State.CurrentLiftMap = nil
+                State.CurrentLiftPlayers = 0
+                State.LiftStatusText = "Left Lift"
+            elseif State.LastTriedLift then
+                State.LiftCooldowns[State.LastTriedLift] = os.clock() + 4.0
+            end
+        end
+    end)
+
+    -- Replica live updates for Currencies & Crates Inventory
+    local myReplicaName = "PlayerData-" .. tostring(LocalPlayer.UserId)
+    bindInboundEvent("ReplicaChange", function(replicaName, changes)
+        if replicaName ~= myReplicaName or type(changes) ~= "table" then return end
+        State.PlayerData = State.PlayerData or {}
+        for _, entry in ipairs(changes) do
+            if type(entry) == "table" and entry.Index ~= nil then
+                local ok, dec = pcall(HttpService.JSONDecode, HttpService, entry.Value)
+                if ok then
+                    State.PlayerData[entry.Index] = dec
+                    if entry.Index == "Inventory" then
+                        State.TradeListDirty = true
+                    end
+                end
+            end
+        end
+    end)
+
+    -- Active trade tracking from TradingHandler
+    bindInboundEvent("TradeNew", function(tradeObj)
+        parseTradeFolder(tradeObj)
+    end)
+    bindInboundEvent("TradeDeclined", function()
+        State.ActiveTradeFolder = nil
+        State.ActiveTradeSide = nil
+        State.TradeSessionAdded = 0
+        State.TradeSessionDone = false
+        State.TradeStatusText = "Trade Cancelled"
+    end)
+    bindInboundEvent("TradeSuccess", function()
+        State.ActiveTradeFolder = nil
+        State.ActiveTradeSide = nil
+        State.TradeSessionAdded = 0
+        State.TradeSessionDone = false
+        State.TradeStatusText = "Trade Success!"
+        State.TradeListDirty = true
+    end)
+
+    local tradesFolder = ReplicatedStorage:FindFirstChild("Trades")
+    if tradesFolder then
+        for _, t in ipairs(tradesFolder:GetChildren()) do
+            parseTradeFolder(t)
+        end
+        trackConn(tradesFolder.ChildAdded:Connect(function(t)
+            task.delay(0.1, function()
+                if not State.Unloaded then parseTradeFolder(t) end
+            end)
+        end))
+        trackConn(tradesFolder.ChildRemoved:Connect(function(t)
+            if State.ActiveTradeFolder == t then
+                State.ActiveTradeFolder = nil
+                State.ActiveTradeSide = nil
+                State.TradeSessionAdded = 0
+                State.TradeSessionDone = false
+                State.TradeStatusText = "Waiting for Trade..."
+            end
+        end))
+    end
+
     local s1 = resolveEventId("Summon1")
     local s10 = resolveEventId("Summon10")
     if s1 and s10 then
@@ -961,17 +1189,22 @@ local function initNetworkWire()
         State.WireStatus = "Waiting for Summon IDs..."
     end
 
+    task.spawn(fetchPlayerReplica)
     return true
 end
 
 -- ============================================================================
--- 4. COINS & IN-GAME AUTO-SELL UI SYNC
+-- 4. COINS, PRESENTS, EVENT CRATE SCANNER & AUTO-SELL SYNC
 -- ============================================================================
 local function readCoins()
     local ls = LocalPlayer:FindFirstChild("leaderstats")
     local coinsVal = ls and ls:FindFirstChild("Coins")
     if coinsVal and (coinsVal:IsA("IntValue") or coinsVal:IsA("NumberValue")) then
         return tonumber(coinsVal.Value) or 0
+    end
+
+    if State.PlayerData and type(State.PlayerData.Currencies) == "table" and State.PlayerData.Currencies.Coins then
+        return tonumber(State.PlayerData.Currencies.Coins) or 0
     end
 
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
@@ -981,27 +1214,146 @@ local function readCoins()
     local currLayout = coinAmount and coinAmount:FindFirstChild("CurrencyLayout")
     local amountLbl = currLayout and currLayout:FindFirstChild("AmountLabel")
     if amountLbl and amountLbl:IsA("TextLabel") then
-        local cleaned = string.gsub(amountLbl.Text, "[,%s]", "")
-        local parsed = tonumber(cleaned)
-        if parsed then
-            return parsed
-        end
+        local parsed = tonumber((string.gsub(amountLbl.Text, "[,%s]", "")))
+        if parsed then return parsed end
     end
-
     return 0
 end
 
-local function isInGameToggleOn(btn)
-    if not (btn and btn:IsA("GuiObject")) then
-        return false
+local function readPresents()
+    local curTbl = State.PlayerData and State.PlayerData.Currencies
+    if type(curTbl) == "table" then
+        if State.PresentCurrencyId and curTbl[State.PresentCurrencyId] ~= nil then
+            return tonumber(curTbl[State.PresentCurrencyId]) or 0
+        end
+        for k, v in pairs(curTbl) do
+            if string.find(string.lower(tostring(k)), "present", 1, true) then
+                State.PresentCurrencyId = k
+                return tonumber(v) or 0
+            end
+        end
     end
+
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local lobby = pg and pg:FindFirstChild("Lobby")
+    if lobby then
+        for _, child in ipairs(lobby:GetChildren()) do
+            if string.find(string.lower(child.Name), "eventframe", 1, true) or string.find(string.lower(child.Name), "christmas", 1, true) then
+                local pAmt = child:FindFirstChild("PresentAmount")
+                local lay = pAmt and pAmt:FindFirstChild("CurrencyLayout")
+                local lbl = lay and lay:FindFirstChild("AmountLabel")
+                if lbl and lbl:IsA("TextLabel") then
+                    local parsed = tonumber((string.gsub(lbl.Text, "[,%s]", "")))
+                    if parsed then return parsed end
+                end
+            end
+        end
+        local currFrame = lobby:FindFirstChild("CurrenciesFrame")
+        local pAmt = currFrame and currFrame:FindFirstChild("PresentAmount")
+        local lay = pAmt and pAmt:FindFirstChild("CurrencyLayout")
+        local lbl = lay and lay:FindFirstChild("AmountLabel")
+        if lbl and lbl:IsA("TextLabel") then
+            local parsed = tonumber((string.gsub(lbl.Text, "[,%s]", "")))
+            if parsed then return parsed end
+        end
+    end
+    return 0
+end
+
+local function parseBtnPrice(btnObj)
+    if not btnObj then return nil end
+    local best = nil
+    for _, desc in ipairs(btnObj:GetDescendants()) do
+        if desc:IsA("TextLabel") then
+            local txt = string.gsub(desc.Text, "[,%s]", "")
+            if not string.match(txt, "^Buy%d+$") then
+                local n = tonumber(txt:match("(%d+)"))
+                if n and n >= 10 then
+                    best = n
+                    break
+                end
+            end
+        end
+    end
+    return best
+end
+
+function F.DiscoverEventCrates()
+    local offers = {}
+    local seen = {}
+    local candidates = {}
+
+    for crateId, info in pairs(State.CrateDatas) do
+        table.insert(candidates, { Id = crateId, Order = (type(info) == "table" and tonumber(info.Order)) or 0, Name = (type(info) == "table" and info.DisplayName) or crateId })
+    end
+    if not State.CrateDatas.SantaCrate then
+        table.insert(candidates, { Id = "SantaCrate", Order = 999, Name = "Santa Crate" })
+    end
+    table.sort(candidates, function(a, b) return a.Order > b.Order end)
+
+    local uiCost1, uiCost3, uiCost10 = nil, nil, nil
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local lobby = pg and pg:FindFirstChild("Lobby")
+    if lobby then
+        for _, child in ipairs(lobby:GetChildren()) do
+            if string.find(string.lower(child.Name), "eventframe", 1, true) then
+                local sf = child:FindFirstChild("ShopFrame")
+                local sl = sf and sf:FindFirstChild("ShopList")
+                local ec = sl and sl:FindFirstChild("EventCrate")
+                local ecInner = ec and ec:FindFirstChild("EventCrate")
+                local ci = ecInner and ecInner:FindFirstChild("CrateInfo")
+                local bc = ci and ci:FindFirstChild("BuyCrates")
+                if bc then
+                    uiCost1 = parseBtnPrice(bc:FindFirstChild("Buy1"))
+                    uiCost3 = parseBtnPrice(bc:FindFirstChild("Buy3"))
+                    uiCost10 = parseBtnPrice(bc:FindFirstChild("Buy10"))
+                end
+            end
+        end
+    end
+
+    local prefixes = { "ChristmasEvent_", "Event_", "" }
+    for _, item in ipairs(candidates) do
+        local cid = item.Id
+        if not seen[cid] then
+            for _, pref in ipairs(prefixes) do
+                local ev1 = pref .. "Buy1" .. cid
+                local ev3 = pref .. "Buy3" .. cid
+                local ev10 = pref .. "Buy10" .. cid
+                if resolveEventId(ev1) or resolveEventId(ev3) or resolveEventId(ev10) then
+                    seen[cid] = true
+                    local c1 = uiCost1 or 300
+                    local c3 = uiCost3 or (c1 * 3)
+                    local c10 = uiCost10 or (c1 * 10)
+                    table.insert(offers, {
+                        CrateId = cid,
+                        DisplayName = item.Name,
+                        Buy1 = resolveEventId(ev1) and ev1 or nil,
+                        Buy3 = resolveEventId(ev3) and ev3 or nil,
+                        Buy10 = resolveEventId(ev10) and ev10 or nil,
+                        Cost1 = c1,
+                        Cost3 = c3,
+                        Cost10 = c10,
+                    })
+                    break
+                end
+            end
+        end
+    end
+
+    State.EventCrateOffers = offers
+    if #offers > 0 and (SharedConfig.SelectedEventCrate == "" or not seen[SharedConfig.SelectedEventCrate]) then
+        SharedConfig.SelectedEventCrate = offers[1].CrateId
+    end
+    return offers
+end
+
+local function isInGameToggleOn(btn)
+    if not (btn and btn:IsA("GuiObject")) then return false end
     if btn:IsA("TextButton") or btn:IsA("TextLabel") then
         local upper = string.upper(btn.Text)
-        if upper == "ON" then
-            return true
-        elseif upper == "OFF" then
-            return false
-        end
+        if upper == "ON" then return true
+        elseif upper == "OFF" then return false end
     end
     local bg = btn.BackgroundColor3
     return bg.G > (bg.R + 0.15) and bg.G > (bg.B + 0.15)
@@ -1010,9 +1362,7 @@ end
 local function countActiveAutoSell()
     local count = 0
     for _, key in ipairs(RARITY_KEYS) do
-        if State.AutoSell[key] == true then
-            count += 1
-        end
+        if State.AutoSell[key] == true then count += 1 end
     end
     return count
 end
@@ -1076,7 +1426,215 @@ local function bindGameAutoSellUI()
 end
 
 -- ============================================================================
--- 5. DARK TABBED HUB UI (MATCHES IN-GAME MENU + PRE-CONFIG + MOBILE SAFE)
+-- 5. LIFTS, TRADE INVENTORY & EVENT BUY HELPERS
+-- ============================================================================
+function F.GetLiftMapName(liftModel)
+    if not (liftModel and liftModel:IsA("Model")) then return nil end
+    local attrMap = liftModel:GetAttribute("Map")
+    if type(attrMap) == "string" and attrMap ~= "" then return attrMap end
+    return liftModel.Name
+end
+
+function F.RefreshLiftMaps()
+    local maps, seen = {}, {}
+    local liftsFolder = workspace:FindFirstChild("Lifts")
+    if liftsFolder then
+        for _, lift in ipairs(liftsFolder:GetChildren()) do
+            local mName = F.GetLiftMapName(lift)
+            if mName and not seen[mName] then
+                seen[mName] = true
+                table.insert(maps, mName)
+            end
+        end
+    end
+    table.sort(maps)
+    State.LiftMaps = maps
+    return maps
+end
+
+function F.HookLiftsWatcher()
+    local liftsFolder = workspace:FindFirstChild("Lifts")
+    if not liftsFolder then return end
+    trackConn(liftsFolder.ChildAdded:Connect(function()
+        State.LiftListDirty = true
+    end))
+    trackConn(liftsFolder.ChildRemoved:Connect(function(ch)
+        State.LiftCooldowns[ch] = nil
+        State.LiftListDirty = true
+    end))
+end
+
+function F.GetLiftCenterAndPart(lift)
+    local area = lift:FindFirstChild("Area")
+    local base = lift:FindFirstChild("Base")
+    local target = (area and area:IsA("BasePart") and area) or (base and base:IsA("BasePart") and base)
+    if not target then return nil, nil end
+    local tpY = target.Position.Y + 2.0
+    if base and base:IsA("BasePart") then
+        tpY = math.max(tpY, base.Position.Y + (base.Size.Y * 0.5) + 3.2)
+    end
+    return Vector3.new(target.Position.X, tpY, target.Position.Z), target
+end
+
+function F.IsLiftOccupied(lift)
+    local status = lift:FindFirstChild("Status")
+    if status then
+        for _, val in pairs(status:GetAttributes()) do
+            if type(val) == "number" and val > 0 then return true end
+        end
+        for _, d in ipairs(status:GetDescendants()) do
+            if (d:IsA("IntValue") or d:IsA("NumberValue")) and d.Value > 0 then
+                return true
+            elseif d:IsA("TextLabel") then
+                local cur = d.Text:match("^(%d+)%s*/%s*%d+")
+                if cur and tonumber(cur) > 0 then return true end
+            end
+        end
+    end
+
+    for _, d in ipairs(lift:GetDescendants()) do
+        if d:IsA("TextLabel") then
+            local cur = d.Text:match("^(%d+)%s*/%s*%d+")
+            if cur and tonumber(cur) > 0 then return true end
+        end
+    end
+
+    local centerPos, part = F.GetLiftCenterAndPart(lift)
+    if centerPos and part then
+        local halfX = math.max(part.Size.X * 0.6, 8)
+        local halfZ = math.max(part.Size.Z * 0.6, 8)
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+                if hrp then
+                    local dx = math.abs(hrp.Position.X - centerPos.X)
+                    local dz = math.abs(hrp.Position.Z - centerPos.Z)
+                    local dy = math.abs(hrp.Position.Y - centerPos.Y)
+                    if dx <= halfX and dz <= halfZ and dy <= 14 then
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+function F.IsLocalPlayerInsideLift(lift)
+    local char = State.CurrentCharacter or LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then return false end
+    local centerPos, part = F.GetLiftCenterAndPart(lift)
+    if not (centerPos and part) then return false end
+    local halfX = math.max(part.Size.X * 0.65, 10)
+    local halfZ = math.max(part.Size.Z * 0.65, 10)
+    return math.abs(hrp.Position.X - centerPos.X) <= halfX
+        and math.abs(hrp.Position.Z - centerPos.Z) <= halfZ
+        and math.abs(hrp.Position.Y - centerPos.Y) <= 15
+end
+
+function F.TeleportToLift(lift)
+    local char = State.CurrentCharacter or LocalPlayer.Character
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (char and hrp and hum and hum.Health > 0) then return false end
+    local centerPos = F.GetLiftCenterAndPart(lift)
+    if not centerPos then return false end
+    hrp.AssemblyLinearVelocity = Vector3.zero
+    hrp.AssemblyAngularVelocity = Vector3.zero
+    char:PivotTo(CFrame.new(centerPos))
+    State.LastTriedLift = lift
+    State.LastLiftTpAt = os.clock()
+    return true
+end
+
+function F.GetOwnedCratesSummary()
+    local inv = State.PlayerData and State.PlayerData.Inventory
+    local cratesInv = inv and inv.Crates
+    local summary = {}
+    if type(cratesInv) ~= "table" then return summary end
+
+    for crateId, uidMap in pairs(cratesInv) do
+        if type(uidMap) == "table" then
+            local meta = State.CratesMeta[crateId]
+            local isTradable = (not meta) or (meta.Tradable ~= false)
+            if isTradable then
+                local uids = {}
+                for uid, copyData in pairs(uidMap) do
+                    if type(uid) == "string" and (type(copyData) ~= "table" or copyData.ReallyLocked ~= true) then
+                        table.insert(uids, uid)
+                    end
+                end
+                if #uids > 0 then
+                    table.sort(uids)
+                    local data = State.CrateDatas[crateId]
+                    table.insert(summary, {
+                        CrateId = crateId,
+                        DisplayName = (type(data) == "table" and data.DisplayName) or crateId,
+                        Count = #uids,
+                        UIDs = uids,
+                    })
+                end
+            end
+        end
+    end
+    table.sort(summary, function(a, b) return a.DisplayName < b.DisplayName end)
+    return summary
+end
+
+function F.ExecuteTradeAddBatch(forceManual)
+    if State.TradeAddingBusy or State.Unloaded then return end
+    local tradeObj = State.ActiveTradeFolder
+    local mySide = State.ActiveTradeSide
+    if not (tradeObj and tradeObj.Parent and mySide) then
+        if forceManual then State.TradeStatusText = "Not in an active trade" end
+        return
+    end
+
+    local myItemsFolder = tradeObj:FindFirstChild(mySide .. "Items")
+    if not myItemsFolder then return end
+
+    local crateId = (UI.HighlightedTradeCrate ~= "" and UI.HighlightedTradeCrate) or SharedConfig.SelectedTradeCrate
+    local list = F.GetOwnedCratesSummary()
+    local targetEntry = nil
+    for _, entry in ipairs(list) do
+        if entry.CrateId == crateId then
+            targetEntry = entry
+            break
+        end
+    end
+    if not targetEntry then
+        if forceManual then State.TradeStatusText = "0 tradable " .. tostring(crateId) end
+        return
+    end
+
+    local wantAmt = math.max(1, tonumber(SharedConfig.TradeAutoAddAmount) or 10)
+    State.TradeAddingBusy = true
+    task.spawn(function()
+        local addedNow = 0
+        for _, uid in ipairs(targetEntry.UIDs) do
+            if State.Unloaded or State.ActiveTradeFolder ~= tradeObj or not tradeObj.Parent then break end
+            if not forceManual and State.TradeSessionAdded >= wantAmt then break end
+            if forceManual and addedNow >= wantAmt then break end
+
+            if not myItemsFolder:FindFirstChild(uid) then
+                if fireBridgeEvent("AddItemToTrade", "Crates", uid) then
+                    addedNow += 1
+                    State.TradeSessionAdded += 1
+                    State.TradeStatusText = string.format("Added %d (%s) -> @%s", State.TradeSessionAdded, crateId, State.ActiveTradePartner)
+                    task.wait(0.05)
+                else
+                    break
+                end
+            end
+        end
+        State.TradeSessionDone = true
+        State.TradeAddingBusy = false
+    end)
+end
+
+-- ============================================================================
+-- 6. DARK TABBED HUB UI (SUMMON, LIFTS, BUY, TRADE, MACRO, MATCH)
 -- ============================================================================
 local function getUiParent()
     if type(gethui) == "function" then
@@ -1324,13 +1882,36 @@ local function refreshUI()
     if UI.SyncLabel then
         UI.SyncLabel.Text = State.SyncText
     end
+    if UI.LiftStatusLabel then
+        UI.LiftStatusLabel.Text = "Lift: " .. State.LiftStatusText
+    end
+    if UI.PresentsLabel then
+        local offer = State.EventCrateOffers[1]
+        local c10 = offer and offer.Cost10 or 3000
+        UI.PresentsLabel.Text = string.format("Presents: %d  |  Bought: %d", math.floor(State.CurrentPresents), State.BuyCount)
+        if UI.PresentsFill then
+            UI.PresentsFill.Size = UDim2.new(math.clamp(State.CurrentPresents / c10, 0, 1), 0, 1, 0)
+        end
+        if UI.BuyPricesLabel then
+            UI.BuyPricesLabel.Text = offer
+                and string.format("Crate: %s | 10x:%d  3x:%d  1x:%d", offer.DisplayName, offer.Cost10, offer.Cost3, offer.Cost1)
+                or "No active event crate remote found"
+        end
+    end
+    if UI.BuyStatusLabel then
+        UI.BuyStatusLabel.Text = "Status: " .. State.BuyStatusText
+    end
+    if UI.TradeStatusLabel then
+        UI.TradeStatusLabel.Text = "Trade: " .. State.TradeStatusText
+    end
     if UI.StatusLabel then
-        UI.StatusLabel.Text = string.format("%s | Coins:%d | Macro:%s | %s",
-            State.WireStatus, math.floor(State.CurrentCoins), tostring(SharedConfig.SelectedMacro), State.StatusText)
+        UI.StatusLabel.Text = string.format("%s | C:%d P:%d | Macro:%s",
+            State.WireStatus, math.floor(State.CurrentCoins), math.floor(State.CurrentPresents), tostring(SharedConfig.SelectedMacro))
     end
-    if State.FileListDirty and UI.RefreshMacroList then
-        pcall(UI.RefreshMacroList)
-    end
+
+    if State.FileListDirty and UI.RefreshMacroList then pcall(UI.RefreshMacroList) end
+    if State.LiftListDirty and UI.RefreshLiftsList then pcall(UI.RefreshLiftsList) end
+    if State.TradeListDirty and UI.RefreshTradeCrates then pcall(UI.RefreshTradeCrates) end
 end
 
 local function unloadHub()
@@ -1434,9 +2015,370 @@ local function buildSummonTab(tabSummon)
     end
 end
 
+local function buildLiftsTab(tabLifts)
+    local cardCtrl = UIH.MakeCard(tabLifts, 1, "Auto Elevator & Safe Start")
+    local liftSt = Instance.new("TextLabel")
+    liftSt.LayoutOrder = 1
+    liftSt.Size = UDim2.new(1, 0, 0, 16)
+    liftSt.BackgroundTransparency = 1
+    liftSt.Font = Enum.Font.Code
+    liftSt.TextSize = 11
+    liftSt.TextXAlignment = Enum.TextXAlignment.Left
+    liftSt.TextColor3 = Theme.Green
+    liftSt.Text = "Lift: Idle"
+    liftSt.Parent = cardCtrl
+    UI.LiftStatusLabel = liftSt
+
+    UIH.AddConfigToggle(cardCtrl, 2, "Auto TP to Empty Elevator", "AutoJoinLift")
+    UIH.AddConfigToggle(cardCtrl, 3, "Auto Start (Every 1s When Inside)", "AutoStartLift")
+    UIH.AddConfigToggle(cardCtrl, 4, "Solo / Avoid Occupied Lifts", "LiftSoloOnly")
+
+    UIH.AddButtonRow(cardCtrl, 5, {
+        { Text = "Refresh Lifts", Color = Theme.Sidebar, Callback = function()
+            State.LiftListDirty = true
+            refreshUI()
+        end },
+        { Text = "TP To Selected Now", Color = Theme.Accent, Callback = function()
+            local liftsFolder = workspace:FindFirstChild("Lifts")
+            if not liftsFolder then return end
+            local targetMap = SharedConfig.SelectedLiftMap
+            for _, lift in ipairs(liftsFolder:GetChildren()) do
+                if F.GetLiftMapName(lift) == targetMap and (not SharedConfig.LiftSoloOnly or not F.IsLiftOccupied(lift)) then
+                    if F.TeleportToLift(lift) then
+                        State.LiftStatusText = "Teleported to " .. targetMap
+                        break
+                    end
+                end
+            end
+            refreshUI()
+        end },
+    })
+
+    local cardMaps = UIH.MakeCard(tabLifts, 2, "Available Elevators (Auto Updates)")
+    local liftScroll = Instance.new("ScrollingFrame")
+    liftScroll.LayoutOrder = 1
+    liftScroll.Size = UDim2.new(1, 0, 0, 130)
+    liftScroll.BackgroundColor3 = Theme.Sidebar
+    liftScroll.BorderSizePixel = 0
+    liftScroll.ScrollBarThickness = 6
+    liftScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    liftScroll.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+    liftScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    liftScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    liftScroll.Parent = cardMaps
+    makeCorner(liftScroll, 6)
+    makePad(liftScroll, 6, 8, 4, 4)
+    makeList(liftScroll, 4)
+
+    function UI.RefreshLiftsList()
+        local maps = F.RefreshLiftMaps()
+        for _, ch in ipairs(liftScroll:GetChildren()) do
+            if ch:IsA("GuiObject") then ch:Destroy() end
+        end
+        if #maps == 0 then
+            local empty = Instance.new("TextLabel")
+            empty.Size = UDim2.new(1, 0, 0, 22)
+            empty.BackgroundTransparency = 1
+            empty.Font = Enum.Font.Code
+            empty.TextSize = 11
+            empty.TextColor3 = Theme.SubText
+            empty.Text = "No lifts found in workspace.Lifts"
+            empty.Parent = liftScroll
+            State.LiftListDirty = false
+            return
+        end
+
+        if SharedConfig.SelectedLiftMap == "" or not table.find(maps, SharedConfig.SelectedLiftMap) then
+            SharedConfig.SelectedLiftMap = maps[1]
+            F.SaveSharedConfig()
+        end
+
+        for idx, mName in ipairs(maps) do
+            local isSel = (mName == SharedConfig.SelectedLiftMap)
+            local totalCount, freeCount = 0, 0
+            local liftsFolder = workspace:FindFirstChild("Lifts")
+            if liftsFolder then
+                for _, lift in ipairs(liftsFolder:GetChildren()) do
+                    if F.GetLiftMapName(lift) == mName then
+                        totalCount += 1
+                        if not F.IsLiftOccupied(lift) then freeCount += 1 end
+                    end
+                end
+            end
+
+            local b = Instance.new("TextButton")
+            b.LayoutOrder = idx
+            b.Size = UDim2.new(1, 0, 0, 26)
+            b.BackgroundColor3 = isSel and Theme.Accent or Theme.Card
+            b.Font = Enum.Font.GothamSemibold
+            b.TextSize = 11
+            b.TextXAlignment = Enum.TextXAlignment.Left
+            b.TextColor3 = Theme.Text
+            b.Text = string.format("  %s%s (%d/%d Free)", isSel and "[ACTIVE] " or "", mName, freeCount, totalCount)
+            b.Parent = liftScroll
+            makeCorner(b, 5)
+            if isSel then makeStroke(b, Theme.Green, 1.2) end
+            trackConn(b.Activated:Connect(function()
+                SharedConfig.SelectedLiftMap = mName
+                UI.HighlightedLiftMap = mName
+                F.SaveSharedConfig()
+                UI.RefreshLiftsList()
+            end))
+        end
+        State.LiftListDirty = false
+    end
+end
+
+local function buildBuyTab(tabBuy)
+    local cardBuy = UIH.MakeCard(tabBuy, 1, "Event Presents Auto-Buy (10 > 3 > 1)")
+    local pRow = UIH.MakeRow(cardBuy, 1, 34)
+    local pLbl = Instance.new("TextLabel")
+    pLbl.Size = UDim2.new(1, 0, 0, 18)
+    pLbl.BackgroundTransparency = 1
+    pLbl.Font = Enum.Font.GothamBold
+    pLbl.TextSize = 12
+    pLbl.TextXAlignment = Enum.TextXAlignment.Left
+    pLbl.TextColor3 = Theme.Text
+    pLbl.Text = "Presents: 0  |  Bought: 0"
+    pLbl.Parent = pRow
+    UI.PresentsLabel = pLbl
+
+    local progBg = Instance.new("Frame")
+    progBg.Size = UDim2.new(1, 0, 0, 10)
+    progBg.Position = UDim2.fromOffset(0, 22)
+    progBg.BackgroundColor3 = Theme.Sidebar
+    progBg.BorderSizePixel = 0
+    progBg.ClipsDescendants = true
+    progBg.Parent = pRow
+    makeCorner(progBg, 5)
+
+    local progFill = Instance.new("Frame")
+    progFill.Size = UDim2.new(0, 0, 1, 0)
+    progFill.BackgroundColor3 = Theme.Green
+    progFill.BorderSizePixel = 0
+    progFill.Parent = progBg
+    makeCorner(progFill, 5)
+    UI.PresentsFill = progFill
+
+    local priceLbl = Instance.new("TextLabel")
+    priceLbl.LayoutOrder = 2
+    priceLbl.Size = UDim2.new(1, 0, 0, 16)
+    priceLbl.BackgroundTransparency = 1
+    priceLbl.Font = Enum.Font.Code
+    priceLbl.TextSize = 11
+    priceLbl.TextXAlignment = Enum.TextXAlignment.Left
+    priceLbl.TextColor3 = Theme.SubText
+    priceLbl.Text = "Detecting event crates..."
+    priceLbl.Parent = cardBuy
+    UI.BuyPricesLabel = priceLbl
+
+    UIH.AddConfigToggle(cardBuy, 3, "Auto Buy Event Crates (10 > 3 > 1)", "AutoBuyEventCrates")
+
+    local stLbl = Instance.new("TextLabel")
+    stLbl.LayoutOrder = 4
+    stLbl.Size = UDim2.new(1, 0, 0, 16)
+    stLbl.BackgroundTransparency = 1
+    stLbl.Font = Enum.Font.Code
+    stLbl.TextSize = 11
+    stLbl.TextXAlignment = Enum.TextXAlignment.Left
+    stLbl.TextColor3 = Theme.Green
+    stLbl.Text = "Status: Idle"
+    stLbl.Parent = cardBuy
+    UI.BuyStatusLabel = stLbl
+
+    UIH.AddButtonRow(cardBuy, 5, {
+        { Text = "Re-Scan Event Shop", Color = Theme.Sidebar, Callback = function()
+            F.InitLobbyMetadata()
+            F.DiscoverEventCrates()
+            refreshUI()
+        end },
+        { Text = "Buy Best Once", Color = Theme.Accent, Callback = function()
+            F.DiscoverEventCrates()
+            local offer = State.EventCrateOffers[1]
+            if not offer then State.BuyStatusText = "No event crate remote"; refreshUI(); return end
+            local p = State.CurrentPresents
+            if p >= offer.Cost10 and offer.Buy10 then
+                fireBridgeEvent(offer.Buy10)
+                State.BuyCount += 10
+                State.BuyStatusText = "Bought 10x " .. offer.DisplayName
+            elseif p >= offer.Cost3 and offer.Buy3 then
+                fireBridgeEvent(offer.Buy3)
+                State.BuyCount += 3
+                State.BuyStatusText = "Bought 3x " .. offer.DisplayName
+            elseif p >= offer.Cost1 and offer.Buy1 then
+                fireBridgeEvent(offer.Buy1)
+                State.BuyCount += 1
+                State.BuyStatusText = "Bought 1x " .. offer.DisplayName
+            else
+                State.BuyStatusText = "Need " .. tostring(offer.Cost1) .. " presents"
+            end
+            refreshUI()
+        end },
+    })
+end
+
+local function buildTradeTab(tabTrade)
+    local cardTrade = UIH.MakeCard(tabTrade, 1, "Trade Auto-Add Crates / Presents (Pre-Config)")
+    local stLbl = Instance.new("TextLabel")
+    stLbl.LayoutOrder = 1
+    stLbl.Size = UDim2.new(1, 0, 0, 16)
+    stLbl.BackgroundTransparency = 1
+    stLbl.Font = Enum.Font.Code
+    stLbl.TextSize = 11
+    stLbl.TextXAlignment = Enum.TextXAlignment.Left
+    stLbl.TextColor3 = Theme.Green
+    stLbl.Text = "Trade: Waiting for Trade..."
+    stLbl.Parent = cardTrade
+    UI.TradeStatusLabel = stLbl
+
+    UIH.AddConfigToggle(cardTrade, 2, "Auto-Add When Trade Opens", "TradeAutoAddEnabled")
+
+    local amtRow = UIH.MakeRow(cardTrade, 3, 28)
+    local amtLbl = Instance.new("TextLabel")
+    amtLbl.Size = UDim2.new(0.45, 0, 1, 0)
+    amtLbl.BackgroundTransparency = 1
+    amtLbl.Font = Enum.Font.Gotham
+    amtLbl.TextSize = 12
+    amtLbl.TextXAlignment = Enum.TextXAlignment.Left
+    amtLbl.TextColor3 = Theme.Text
+    amtLbl.Text = "Amount to Put:"
+    amtLbl.Parent = amtRow
+
+    local amtBox = Instance.new("TextBox")
+    amtBox.Size = UDim2.new(0.24, 0, 0, 24)
+    amtBox.Position = UDim2.new(0.46, 0, 0.5, -12)
+    amtBox.BackgroundColor3 = Theme.Sidebar
+    amtBox.Font = Enum.Font.GothamBold
+    amtBox.TextSize = 11
+    amtBox.TextColor3 = Theme.Text
+    amtBox.ClearTextOnFocus = false
+    amtBox.Text = tostring(SharedConfig.TradeAutoAddAmount or 10)
+    amtBox.Parent = amtRow
+    makeCorner(amtBox, 5)
+    makeStroke(amtBox, Theme.Stroke, 1)
+
+    local function syncAmtBox()
+        UI.SuppressTradeBox = true
+        amtBox.Text = tostring(SharedConfig.TradeAutoAddAmount)
+        UI.SuppressTradeBox = false
+    end
+
+    trackConn(amtBox.FocusLost:Connect(function()
+        if UI.SuppressTradeBox then return end
+        local n = math.clamp(math.floor(tonumber(amtBox.Text) or 10), 1, 999)
+        SharedConfig.TradeAutoAddAmount = n
+        syncAmtBox()
+        F.SaveSharedConfig()
+    end))
+
+    local function quickAmt(xOff, txt, val)
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(0.085, 0, 0, 24)
+        b.Position = UDim2.new(xOff, 0, 0.5, -12)
+        b.BackgroundColor3 = Theme.Sidebar
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 10
+        b.TextColor3 = Theme.Accent
+        b.Text = txt
+        b.Parent = amtRow
+        makeCorner(b, 4)
+        trackConn(b.Activated:Connect(function()
+            SharedConfig.TradeAutoAddAmount = val
+            syncAmtBox()
+            F.SaveSharedConfig()
+        end))
+    end
+    quickAmt(0.72, "5", 5)
+    quickAmt(0.815, "10", 10)
+    quickAmt(0.91, "All", 999)
+
+    UIH.AddButtonRow(cardTrade, 4, {
+        { Text = "Fast Add Now", Color = Theme.Green, Callback = function()
+            F.ExecuteTradeAddBatch(true)
+            refreshUI()
+        end },
+        { Text = "Refresh Inv", Color = Theme.Sidebar, Callback = function()
+            task.spawn(function()
+                fetchPlayerReplica()
+                State.TradeListDirty = true
+                refreshUI()
+            end)
+        end },
+    })
+
+    local cardInv = UIH.MakeCard(tabTrade, 2, "Your Crates & Gifts (Click to Highlight)")
+    local crateScroll = Instance.new("ScrollingFrame")
+    crateScroll.LayoutOrder = 1
+    crateScroll.Size = UDim2.new(1, 0, 0, 125)
+    crateScroll.BackgroundColor3 = Theme.Sidebar
+    crateScroll.BorderSizePixel = 0
+    crateScroll.ScrollBarThickness = 6
+    crateScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+    crateScroll.ElasticBehavior = Enum.ElasticBehavior.WhenScrollable
+    crateScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    crateScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    crateScroll.Parent = cardInv
+    makeCorner(crateScroll, 6)
+    makePad(crateScroll, 6, 8, 4, 4)
+    makeList(crateScroll, 4)
+
+    function UI.RefreshTradeCrates()
+        local list = F.GetOwnedCratesSummary()
+        for _, ch in ipairs(crateScroll:GetChildren()) do
+            if ch:IsA("GuiObject") then ch:Destroy() end
+        end
+        if #list == 0 then
+            local empty = Instance.new("TextLabel")
+            empty.Size = UDim2.new(1, 0, 0, 22)
+            empty.BackgroundTransparency = 1
+            empty.Font = Enum.Font.Code
+            empty.TextSize = 11
+            empty.TextColor3 = Theme.SubText
+            empty.Text = "No tradable crates/gifts found (Click Refresh Inv)"
+            empty.Parent = crateScroll
+            State.TradeListDirty = false
+            return
+        end
+
+        local curSel = (UI.HighlightedTradeCrate ~= "" and UI.HighlightedTradeCrate) or SharedConfig.SelectedTradeCrate
+        local foundSel = false
+        for _, item in ipairs(list) do
+            if item.CrateId == curSel then foundSel = true; break end
+        end
+        if not foundSel then
+            curSel = list[1].CrateId
+            SharedConfig.SelectedTradeCrate = curSel
+            UI.HighlightedTradeCrate = curSel
+            F.SaveSharedConfig()
+        end
+
+        for idx, item in ipairs(list) do
+            local isSel = (item.CrateId == curSel)
+            local fb = Instance.new("TextButton")
+            fb.LayoutOrder = idx
+            fb.Size = UDim2.new(1, 0, 0, 26)
+            fb.BackgroundColor3 = isSel and Theme.Accent or Theme.Card
+            fb.Font = Enum.Font.GothamSemibold
+            fb.TextSize = 11
+            fb.TextXAlignment = Enum.TextXAlignment.Left
+            fb.TextColor3 = Theme.Text
+            fb.Text = string.format("  %s%s (x%d)", isSel and "[SELECTED] " or "", item.DisplayName, item.Count)
+            fb.Parent = crateScroll
+            makeCorner(fb, 5)
+            if isSel then makeStroke(fb, Theme.Green, 1.2) end
+            trackConn(fb.Activated:Connect(function()
+                SharedConfig.SelectedTradeCrate = item.CrateId
+                UI.HighlightedTradeCrate = item.CrateId
+                F.SaveSharedConfig()
+                UI.RefreshTradeCrates()
+            end))
+        end
+        State.TradeListDirty = false
+    end
+end
+
 local function buildMacroTab(tabMacro)
     local cardFiles = UIH.MakeCard(tabMacro, 1, "Pre-Select Macro (Click to Highlight -> Load)")
-
     local infoLbl = Instance.new("TextLabel")
     infoLbl.LayoutOrder = 1
     infoLbl.Size = UDim2.new(1, 0, 0, 16)
@@ -1468,7 +2410,7 @@ local function buildMacroTab(tabMacro)
 
     local macroScroll = Instance.new("ScrollingFrame")
     macroScroll.LayoutOrder = 3
-    macroScroll.Size = UDim2.new(1, 0, 0, 115)
+    macroScroll.Size = UDim2.new(1, 0, 0, 100)
     macroScroll.BackgroundColor3 = Theme.Sidebar
     macroScroll.BorderSizePixel = 0
     macroScroll.ScrollBarThickness = 6
@@ -1494,7 +2436,7 @@ local function buildMacroTab(tabMacro)
 
     local stepScroll = Instance.new("ScrollingFrame")
     stepScroll.LayoutOrder = 5
-    stepScroll.Size = UDim2.new(1, 0, 0, 82)
+    stepScroll.Size = UDim2.new(1, 0, 0, 76)
     stepScroll.BackgroundColor3 = Theme.Sidebar
     stepScroll.BorderSizePixel = 0
     stepScroll.ScrollBarThickness = 6
@@ -1514,8 +2456,7 @@ local function buildMacroTab(tabMacro)
         local name = (UI.HighlightedMacro ~= "" and UI.HighlightedMacro) or SharedConfig.SelectedMacro
         local steps = State.MacroStepCache[name] or {}
         previewLbl.Text = string.format("Preview (%s): %d steps", tostring(name), #steps)
-        local maxShow = math.min(#steps, 25)
-        for i = 1, maxShow do
+        for i = 1, math.min(#steps, 25) do
             local st = steps[i]
             local lbl = Instance.new("TextLabel")
             lbl.LayoutOrder = i
@@ -1572,9 +2513,7 @@ local function buildMacroTab(tabMacro)
             fb.Text = string.format("  %s%s (%d steps)", isActive and "[LOADED] " or "", mName, steps and #steps or 0)
             fb.Parent = macroScroll
             makeCorner(fb, 4)
-            if isActive then
-                makeStroke(fb, Theme.Green, 1.2)
-            end
+            if isActive then makeStroke(fb, Theme.Green, 1.2) end
             trackConn(fb.Activated:Connect(function()
                 UI.HighlightedMacro = mName
                 UI.RefreshMacroList()
@@ -1864,7 +2803,7 @@ local function buildUI()
     side.Active = true
     side.Parent = body
     makePad(side, 8, 8, 8, 8)
-    makeList(side, 6)
+    makeList(side, 5)
     bindDragHandle(side)
 
     local content = Instance.new("Frame")
@@ -1882,7 +2821,7 @@ local function buildUI()
     local function createTab(name, order)
         local btn = Instance.new("TextButton")
         btn.LayoutOrder = order
-        btn.Size = UDim2.new(1, 0, 0, 32)
+        btn.Size = UDim2.new(1, 0, 0, 30)
         btn.BackgroundColor3 = Theme.Card
         btn.Font = Enum.Font.GothamSemibold
         btn.TextSize = 11
@@ -1911,8 +2850,11 @@ local function buildUI()
     end
 
     buildSummonTab(createTab("Summon", 1))
-    buildMacroTab(createTab("Macro", 2))
-    buildMatchTab(createTab("Match", 3))
+    buildLiftsTab(createTab("Lifts", 2))
+    buildBuyTab(createTab("Buy", 3))
+    buildTradeTab(createTab("Trade", 4))
+    buildMacroTab(createTab("Macro", 5))
+    buildMatchTab(createTab("Match", 6))
 
     selectTab("Summon")
     updateResponsiveLayout(true)
@@ -1925,66 +2867,45 @@ local function buildUI()
 end
 
 -- ============================================================================
--- 6. SUMMON PRIORITY LOOP (NO AUTO-UNCHECK ON REFUSAL)
+-- 7. AUTOMATION PROCESSORS (SUMMON, LIFTS, BUY, TRADE)
 -- ============================================================================
 local function decideSummonAction(coins)
     local want900 = State.Check900
     local want100 = State.Check100
-
-    if not want900 and not want100 then
-        return nil, "Idle"
-    end
+    if not want900 and not want100 then return nil, "Idle" end
 
     if want900 and want100 then
-        if coins >= Config.Cost10x then
-            return "Summon10", "Sending 900 Summon (10x)"
-        elseif coins >= Config.Cost1x then
-            return "Summon1", "Below 900 -> Sending 100 Summon (1x)"
-        else
-            return nil, "Waiting for 100 coins (kept checked)"
-        end
+        if coins >= Config.Cost10x then return "Summon10", "Sending 900 Summon (10x)"
+        elseif coins >= Config.Cost1x then return "Summon1", "Below 900 -> Sending 100 Summon (1x)"
+        else return nil, "Waiting for 100 coins (kept checked)" end
     elseif want900 then
-        if coins >= Config.Cost10x then
-            return "Summon10", "Sending 900 Summon (10x)"
-        end
+        if coins >= Config.Cost10x then return "Summon10", "Sending 900 Summon (10x)" end
         return nil, "Waiting for 900 coins (kept checked)"
     else
-        if coins >= Config.Cost1x then
-            return "Summon1", "Sending 100 Summon (1x)"
-        end
+        if coins >= Config.Cost1x then return "Summon1", "Sending 100 Summon (1x)" end
         return nil, "Waiting for 100 coins (kept checked)"
     end
 end
 
 local function processSummonTick()
-    if State.Unloaded then
-        return
-    end
-
+    if State.Unloaded then return end
     if not State.WireReady then
-        local s1 = resolveEventId("Summon1")
-        local s10 = resolveEventId("Summon10")
+        local s1, s10 = resolveEventId("Summon1"), resolveEventId("Summon10")
         if s1 and s10 then
             State.WireReady = true
             State.WireStatus = "Wire OK (" .. s1 .. "/" .. s10 .. ")"
         else
-            State.StatusText = "Waiting for Summon IDs (kept checked)"
+            State.StatusText = "Waiting for Summon IDs"
             return
         end
     end
 
     local eventName, statusMsg = decideSummonAction(State.CurrentCoins)
-    if not eventName then
-        State.StatusText = statusMsg
-        return
-    end
+    if not eventName then State.StatusText = statusMsg; return end
 
     local now = os.clock()
-    if (now - State.LastSummonSentAt) < Config.SummonInterval then
-        return
-    end
+    if (now - State.LastSummonSentAt) < Config.SummonInterval then return end
 
-    -- Build clean autoSell table snapshot matching SummonHandler u15 keys
     local autoSellPayload = {
         Basic = State.AutoSell.Basic == true,
         Uncommon = State.AutoSell.Uncommon == true,
@@ -1992,40 +2913,222 @@ local function processSummonTick()
         Epic = State.AutoSell.Epic == true,
         Legendary = State.AutoSell.Legendary == true,
     }
-
     State.LastSummonSentAt = now
-    local sent = fireBridgeEvent(eventName, autoSellPayload)
-    if sent then
+    if fireBridgeEvent(eventName, autoSellPayload) then
         State.StatusText = statusMsg
     else
-        -- Never uncheck State.Check900 or State.Check100 if refused or missing
-        State.StatusText = "Refused / Retrying (kept checked)"
+        State.StatusText = "Refused / Retrying"
+    end
+end
+
+local function processLiftTick()
+    if State.Unloaded then return end
+    local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+    local lobby = pg and pg:FindFirstChild("Lobby")
+    local qFrame = lobby and lobby:FindFirstChild("QueueFrame")
+    local qVisible = (qFrame and qFrame:IsA("GuiObject") and qFrame.Visible == true) or false
+    local now = os.clock()
+
+    -- Verify we are still truly inside the lift when QueueFrame closes
+    if not qVisible and State.InElevator and (now - State.LastLiftTpAt) > 2.0 then
+        State.InElevator = false
+        State.CurrentLiftId = nil
+        State.CurrentLiftMap = nil
+    end
+
+    -- 1) Safe Auto-Start (ONLY fires if QueueLeaderChanged confirmed us leader AND QueueFrame is Visible AND physically in lift)
+    if SharedConfig.AutoStartLift then
+        if State.InElevator and State.CurrentLiftId and qVisible then
+            local physicallyIn = false
+            local liftsFolder = workspace:FindFirstChild("Lifts")
+            if liftsFolder then
+                for _, lift in ipairs(liftsFolder:GetChildren()) do
+                    if F.GetLiftMapName(lift) == State.CurrentLiftMap and F.IsLocalPlayerInsideLift(lift) then
+                        physicallyIn = true
+                        break
+                    end
+                end
+            end
+            if physicallyIn and (now - State.LastStartSentAt) >= 1.0 then
+                State.LastStartSentAt = now
+                if fireBridgeEvent("StartTeleport", State.CurrentLiftId) then
+                    State.LiftStatusText = string.format("Starting %s (%s)...", tostring(State.CurrentLiftMap), tostring(State.CurrentLiftId))
+                end
+            elseif not physicallyIn then
+                State.InElevator = false
+                State.CurrentLiftId = nil
+            end
+        end
+    end
+
+    -- 2) Auto-TP to Empty Elevator of Selected Map
+    if not SharedConfig.AutoJoinLift then
+        if not State.InElevator then State.LiftStatusText = "Idle" end
+        return
+    end
+
+    if State.InElevator and qVisible then
+        if State.CurrentLiftMap == SharedConfig.SelectedLiftMap then
+            return
+        end
+    end
+
+    -- If we TPed to a lift >2s ago and still did not become leader, mark it taken and move on
+    if State.LastTriedLift and not State.InElevator and (now - State.LastLiftTpAt) > 2.0 and (now - State.LastLiftTpAt) < 5.0 then
+        if F.IsLocalPlayerInsideLift(State.LastTriedLift) then
+            State.LiftCooldowns[State.LastTriedLift] = now + 4.5
+            State.LastTriedLift = nil
+        end
+    end
+
+    local liftsFolder = workspace:FindFirstChild("Lifts")
+    if not liftsFolder then
+        State.LiftStatusText = "No Lifts folder"
+        return
+    end
+
+    local targetMap = SharedConfig.SelectedLiftMap
+    if targetMap == "" then
+        State.LiftStatusText = "Select a map"
+        return
+    end
+
+    if (now - State.LastLiftTpAt) < 0.75 then return end
+
+    local candidateLift = nil
+    local foundAnyOfMap = false
+    for _, lift in ipairs(liftsFolder:GetChildren()) do
+        if F.GetLiftMapName(lift) == targetMap then
+            foundAnyOfMap = true
+            local cd = State.LiftCooldowns[lift] or 0
+            if now >= cd and (not SharedConfig.LiftSoloOnly or not F.IsLiftOccupied(lift)) then
+                candidateLift = lift
+                break
+            end
+        end
+    end
+
+    if not foundAnyOfMap then
+        State.LiftStatusText = "Waiting for " .. targetMap .. " lift..."
+        return
+    end
+
+    if not candidateLift then
+        State.LiftStatusText = "All " .. targetMap .. " lifts busy..."
+        return
+    end
+
+    if not F.IsLocalPlayerInsideLift(candidateLift) then
+        if F.TeleportToLift(candidateLift) then
+            State.LiftStatusText = "Entered " .. targetMap .. " -> Waiting leader..."
+        end
+    else
+        State.LastTriedLift = candidateLift
+        State.LiftStatusText = "Inside " .. targetMap .. " -> Waiting leader..."
+    end
+end
+
+local function processBuyTick()
+    if State.Unloaded or not SharedConfig.AutoBuyEventCrates then
+        if not SharedConfig.AutoBuyEventCrates then State.BuyStatusText = "Idle" end
+        return
+    end
+
+    if #State.EventCrateOffers == 0 then
+        F.DiscoverEventCrates()
+    end
+    local offer = State.EventCrateOffers[1]
+    if not offer then
+        State.BuyStatusText = "No event crate found"
+        return
+    end
+
+    local now = os.clock()
+    if (now - State.LastBuySentAt) < Config.BuyInterval then return end
+
+    local p = State.CurrentPresents
+    if p >= offer.Cost10 and offer.Buy10 then
+        State.LastBuySentAt = now
+        if fireBridgeEvent(offer.Buy10) then
+            State.BuyCount += 10
+            State.BuyStatusText = "Bought 10x " .. offer.DisplayName
+        end
+    elseif p >= offer.Cost3 and offer.Buy3 then
+        State.LastBuySentAt = now
+        if fireBridgeEvent(offer.Buy3) then
+            State.BuyCount += 3
+            State.BuyStatusText = "Bought 3x " .. offer.DisplayName
+        end
+    elseif p >= offer.Cost1 and offer.Buy1 then
+        State.LastBuySentAt = now
+        if fireBridgeEvent(offer.Buy1) then
+            State.BuyCount += 1
+            State.BuyStatusText = "Bought 1x " .. offer.DisplayName
+        end
+    else
+        State.BuyStatusText = string.format("Waiting for %d presents (have %d)", offer.Cost1, math.floor(p))
+    end
+end
+
+local function processTradeTick()
+    if State.Unloaded then return end
+    if not State.ActiveTradeFolder then
+        local tradesFolder = ReplicatedStorage:FindFirstChild("Trades")
+        if tradesFolder then
+            for _, t in ipairs(tradesFolder:GetChildren()) do
+                parseTradeFolder(t)
+                if State.ActiveTradeFolder then break end
+            end
+        end
+        return
+    end
+
+    if not State.ActiveTradeFolder.Parent then
+        State.ActiveTradeFolder = nil
+        State.ActiveTradeSide = nil
+        State.TradeSessionAdded = 0
+        State.TradeSessionDone = false
+        State.TradeStatusText = "Waiting for Trade..."
+        return
+    end
+
+    if SharedConfig.TradeAutoAddEnabled and not State.TradeSessionDone and not State.TradeAddingBusy then
+        F.ExecuteTradeAddBatch(false)
     end
 end
 
 -- ============================================================================
--- 7. STARTUP & HEARTBEAT POLLING (PRE-ALLOCATED TIMERS)
+-- 8. STARTUP & HEARTBEAT POLLING
 -- ============================================================================
 F.LoadSharedConfig()
+F.InitLobbyMetadata()
 F.ListMacros()
+F.RefreshLiftMaps()
+F.HookLiftsWatcher()
 buildUI()
 initNetworkWire()
+F.DiscoverEventCrates()
 bindGameAutoSellUI()
 State.CurrentCoins = readCoins()
+State.CurrentPresents = readPresents()
 State.FileListDirty = true
+State.LiftListDirty = true
+State.TradeListDirty = true
 refreshUI()
 
 trackConn(RunService.Heartbeat:Connect(function(dt)
-    if State.Unloaded then
-        return
-    end
+    if State.Unloaded then return end
 
     LoopTimers.SyncElapsed += dt
     LoopTimers.SummonElapsed += dt
+    LoopTimers.LiftElapsed += dt
+    LoopTimers.BuyElapsed += dt
+    LoopTimers.TradeElapsed += dt
 
     if LoopTimers.SyncElapsed >= Config.SyncInterval then
         LoopTimers.SyncElapsed = 0
         State.CurrentCoins = readCoins()
+        State.CurrentPresents = readPresents()
         if next(GameSyncHooks) == nil then
             bindGameAutoSellUI()
         end
@@ -2038,5 +3141,20 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
             processSummonTick()
             refreshUI()
         end
+    end
+
+    if LoopTimers.LiftElapsed >= 0.35 then
+        LoopTimers.LiftElapsed = 0
+        processLiftTick()
+    end
+
+    if LoopTimers.BuyElapsed >= 0.45 then
+        LoopTimers.BuyElapsed = 0
+        processBuyTick()
+    end
+
+    if LoopTimers.TradeElapsed >= 0.20 then
+        LoopTimers.TradeElapsed = 0
+        processTradeTick()
     end
 end))
