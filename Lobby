@@ -541,6 +541,7 @@ local Config = {
     SummonInterval = 0.75,
     SyncInterval = 0.45,
     BuyInterval = 0.85,
+    BoostUseInterval = 0.25,
     ClaimInterval = 0.60,
 }
 
@@ -580,6 +581,7 @@ local DefaultSharedConfig = {
     AutoBuyLuckBoost = false,
     AutoBuyCoinsBoost = false,
     BoostBuyMode = "10x > 1x",
+    AutoUseAllBoosts = false,
     AutoUseLuckBoost = false,
     AutoUseCoinsBoost = false,
     AutoClaimBattlepass = false,
@@ -663,7 +665,9 @@ local State = {
     LastReplicaFetchAt = 0,
     FetchingReplica = false,
     ManualClaimBurst = false,
+    ManualUseAllBoosts = false,
     BuyRotateIdx = 0,
+    BoostUseRotateIdx = 0,
     FileListDirty = true,
     LiftListDirty = true,
     TradeListDirty = true,
@@ -674,6 +678,7 @@ local State = {
     TroopDatas = {},
     TroopsMeta = {},
     CurrenciesMeta = {},
+    BoostsMeta = {},
     QuestsMeta = {},
     ChristmasQuestsMeta = {},
     PlayerData = nil,
@@ -682,9 +687,14 @@ local State = {
         ["2xLuckBoost"] = { BoostId = "2xLuckBoost", DisplayName = "Luck Boost" },
         ["2xCoinsBoost"] = { BoostId = "2xCoinsBoost", DisplayName = "2x Coins Boost" },
     },
+    ActiveBoostIds = { "2xLuckBoost", "2xCoinsBoost" },
     BoostInv = { ["2xLuckBoost"] = 0, ["2xCoinsBoost"] = 0 },
     BoostTimers = { ["2xLuckBoost"] = 0, ["2xCoinsBoost"] = 0 },
     BoostUseCooldowns = { ["2xLuckBoost"] = 0, ["2xCoinsBoost"] = 0 },
+    BoostUseInflight = {
+        ["2xLuckBoost"] = { Count = 0, LastSentAt = 0, LastAckAt = 0, BaseInv = 0, BaseTimer = 0, StalledStrikes = 0 },
+        ["2xCoinsBoost"] = { Count = 0, LastSentAt = 0, LastAckAt = 0, BaseInv = 0, BaseTimer = 0, StalledStrikes = 0 },
+    },
     HasDoubleCoinsPass = false,
     ReadyCounts = { BP = 0, Daily = 0, Weekly = 0, Event = 0 },
     ClaimCandidates = {},
@@ -713,6 +723,7 @@ local LoopTimers = {
     SyncElapsed = 0,
     LiftElapsed = 0,
     BuyElapsed = 0,
+    BoostUseElapsed = 0,
     ClaimElapsed = 0,
     TradeElapsed = 0,
 }
@@ -900,6 +911,7 @@ function F.InitLobbyMetadata()
         local trMeta = folder:FindFirstChild("Troops")
         local qdMod = folder:FindFirstChild("QuestsData")
         local cqMod = folder:FindFirstChild("ChristmasQuests")
+        local bMod = folder:FindFirstChild("Boosts")
         if cMod and cMod:IsA("ModuleScript") then
             local ok, res = pcall(require, cMod)
             if ok and type(res) == "table" then State.CrateDatas = res end
@@ -915,6 +927,10 @@ function F.InitLobbyMetadata()
         if trMeta and trMeta:IsA("ModuleScript") then
             local ok, res = pcall(require, trMeta)
             if ok and type(res) == "table" then State.TroopsMeta = res end
+        end
+        if bMod and bMod:IsA("ModuleScript") then
+            local ok, res = pcall(require, bMod)
+            if ok and type(res) == "table" then State.BoostsMeta = res end
         end
         if qdMod and qdMod:IsA("ModuleScript") then
             local ok, res = pcall(require, qdMod)
@@ -1156,6 +1172,9 @@ local function fetchPlayerReplica()
         end
     end
     State.FetchingReplica = false
+    if found and F.ReadBoostState then
+        F.ReadBoostState()
+    end
     return found
 end
 
@@ -1237,6 +1256,7 @@ local function initNetworkWire()
     bindInboundEvent("ReplicaChange", function(replicaName, changes)
         if replicaName ~= myReplicaName or type(changes) ~= "table" then return end
         State.PlayerData = State.PlayerData or {}
+        local boostDirty = false
         for _, entry in ipairs(changes) do
             if type(entry) == "table" and entry.Index ~= nil then
                 local ok, dec = pcall(HttpService.JSONDecode, HttpService, entry.Value)
@@ -1244,9 +1264,14 @@ local function initNetworkWire()
                     State.PlayerData[entry.Index] = dec
                     if entry.Index == "Inventory" or entry.Index == "EquippedTroopIds" then
                         State.TradeListDirty = true
+                    elseif entry.Index == "BoostInv" or entry.Index == "Boosts" or entry.Index == "Gamepasses" then
+                        boostDirty = true
                     end
                 end
             end
+        end
+        if boostDirty and F.ReadBoostState then
+            F.ReadBoostState()
         end
     end)
 
@@ -1556,11 +1581,75 @@ function F.FormatBoostTimer(sec)
     return string.format("%02d:%02d", m, s)
 end
 
+local function getBoostInflight(boostId)
+    local inf = State.BoostUseInflight[boostId]
+    if not inf then
+        inf = { Count = 0, LastSentAt = 0, LastAckAt = 0, BaseInv = 0, BaseTimer = 0, StalledStrikes = 0 }
+        State.BoostUseInflight[boostId] = inf
+    end
+    return inf
+end
+
+function F.SyncBoostInflightFromServer()
+    local now = os.clock()
+    for _, boostId in ipairs(State.ActiveBoostIds) do
+        local inf = getBoostInflight(boostId)
+        local curInv = State.BoostInv[boostId] or 0
+        local curTimer = State.BoostTimers[boostId] or 0
+
+        if inf.Count > 0 then
+            local deltaInv = inf.BaseInv - curInv
+            if deltaInv > 0 then
+                inf.Count = math.max(0, inf.Count - deltaInv)
+                inf.BaseInv = curInv
+                inf.BaseTimer = curTimer
+                inf.LastAckAt = now
+                inf.StalledStrikes = 0
+            elseif curInv > inf.BaseInv then
+                inf.BaseInv = curInv
+                inf.BaseTimer = curTimer
+                inf.LastAckAt = now
+                inf.StalledStrikes = 0
+            elseif curTimer > inf.BaseTimer then
+                inf.BaseTimer = curTimer
+                inf.LastAckAt = now
+                inf.StalledStrikes = 0
+            elseif (now - inf.LastAckAt) >= 2.0 then
+                inf.Count = 0
+                inf.BaseInv = curInv
+                inf.BaseTimer = curTimer
+                inf.LastAckAt = now
+                inf.StalledStrikes += 1
+                if inf.StalledStrikes >= 3 then
+                    State.BoostUseCooldowns[boostId] = now + 5.0
+                    inf.StalledStrikes = 0
+                    local disp = BOOST_DISPLAY[boostId] or boostId
+                    State.BoostBuyStatusText = "Boost use paused 5s (" .. disp .. ")"
+                end
+            end
+        else
+            inf.BaseInv = curInv
+            inf.BaseTimer = curTimer
+        end
+    end
+end
+
 function F.ReadBoostState()
     local pd = State.PlayerData
     local hasBoostInv = type(pd) == "table" and type(pd.BoostInv) == "table"
     local hasBoostTimers = type(pd) == "table" and type(pd.Boosts) == "table"
     State.HasDoubleCoinsPass = (type(pd) == "table" and type(pd.Gamepasses) == "table" and pd.Gamepasses.DoubleCoins == true)
+
+    if hasBoostInv then
+        for boostId in pairs(pd.BoostInv) do
+            local meta = State.BoostsMeta and State.BoostsMeta[boostId]
+            local isTimed = (boostId ~= "FriendBoost") and (type(meta) ~= "table" or meta.Timed ~= false)
+            if isTimed and not table.find(State.ActiveBoostIds, boostId) then
+                table.insert(State.ActiveBoostIds, boostId)
+                getBoostInflight(boostId)
+            end
+        end
+    end
 
     local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
     local lobby = pg and pg:FindFirstChild("Lobby")
@@ -1577,7 +1666,7 @@ function F.ReadBoostState()
     local mainFrames = (not hasBoostTimers) and pg and pg:FindFirstChild("MainFrames") or nil
     local boostsHud = mainFrames and mainFrames:FindFirstChild("Boosts") or nil
 
-    for _, boostId in ipairs(BOOST_IDS) do
+    for _, boostId in ipairs(State.ActiveBoostIds) do
         if hasBoostInv then
             State.BoostInv[boostId] = tonumber(pd.BoostInv[boostId]) or 0
         elseif sf3 then
@@ -1602,6 +1691,8 @@ function F.ReadBoostState()
             end
         end
     end
+
+    F.SyncBoostInflightFromServer()
 end
 
 local function getEventPassXPToLevelUp(lvl)
@@ -2820,8 +2911,9 @@ function F.TryUseBoost(boostId, isManual)
         if isManual then State.BoostBuyStatusText = "0x " .. disp .. " in inventory" end
         return false
     end
-    local rem = State.BoostTimers[boostId] or 0
-    if not isManual and rem > 0 then
+    local inf = getBoostInflight(boostId)
+    local effectiveOwned = owned - inf.Count
+    if not isManual and effectiveOwned <= 0 then
         return false
     end
     if not resolveEventId("UseTimedBoost") then
@@ -2829,13 +2921,20 @@ function F.TryUseBoost(boostId, isManual)
         return false
     end
     local now = os.clock()
-    if not isManual and ((now - State.LastBoostUseAt) < 2.0 or now < (State.BoostUseCooldowns[boostId] or 0)) then
+    if not isManual and ((now - State.LastBoostUseAt) < Config.BoostUseInterval or now < (State.BoostUseCooldowns[boostId] or 0)) then
         return false
     end
+    if inf.Count == 0 then
+        inf.BaseInv = owned
+        inf.BaseTimer = State.BoostTimers[boostId] or 0
+        inf.LastAckAt = now
+    end
     State.LastBoostUseAt = now
-    State.BoostUseCooldowns[boostId] = now + 8.0
+    inf.LastSentAt = now
     if fireBridgeEvent("UseTimedBoost", boostId) then
-        State.BoostBuyStatusText = "Activated 1x " .. disp
+        inf.Count += 1
+        local leftEst = math.max(0, owned - inf.Count)
+        State.BoostBuyStatusText = string.format("Activated 1x %s (%d left)", disp, leftEst)
         return true
     end
     return false
@@ -3000,11 +3099,12 @@ local function buildBuyTab(tabBuy)
     UIH.AddConfigToggle(cardBoosts, 3, "Auto Buy Luck Boost (Presents)", "AutoBuyLuckBoost")
     UIH.AddConfigToggle(cardBoosts, 4, "Auto Buy 2x Coins Boost (Presents)", "AutoBuyCoinsBoost")
     UIH.AddCycle(cardBoosts, 5, "Boost Buy Mode", "BoostBuyMode", BOOST_BUY_MODES)
-    UIH.AddConfigToggle(cardBoosts, 6, "Auto Use Luck Boost (When OFF)", "AutoUseLuckBoost")
-    UIH.AddConfigToggle(cardBoosts, 7, "Auto Use 2x Coins Boost (When OFF)", "AutoUseCoinsBoost")
+    UIH.AddConfigToggle(cardBoosts, 6, "Auto Use All Boosts (Drain Stack)", "AutoUseAllBoosts")
+    UIH.AddConfigToggle(cardBoosts, 7, "Auto Use Luck Boost (All Owned)", "AutoUseLuckBoost")
+    UIH.AddConfigToggle(cardBoosts, 8, "Auto Use 2x Coins (All Owned)", "AutoUseCoinsBoost")
 
     local bStLbl = Instance.new("TextLabel")
-    bStLbl.LayoutOrder = 8
+    bStLbl.LayoutOrder = 9
     bStLbl.Size = UDim2.new(1, 0, 0, 16)
     bStLbl.BackgroundTransparency = 1
     bStLbl.Font = Enum.Font.Code
@@ -3016,7 +3116,7 @@ local function buildBuyTab(tabBuy)
     bStLbl.Parent = cardBoosts
     UI.BoostBuyStatusLabel = bStLbl
 
-    UIH.AddButtonRow(cardBoosts, 9, {
+    UIH.AddButtonRow(cardBoosts, 10, {
         { Text = "Buy 1x Luck", Color = Theme.Accent, Callback = function()
             F.TryBuyBoost("2xLuckBoost", "1x Only", true)
             refreshUI()
@@ -3027,7 +3127,7 @@ local function buildBuyTab(tabBuy)
         end },
     })
 
-    UIH.AddButtonRow(cardBoosts, 10, {
+    UIH.AddButtonRow(cardBoosts, 11, {
         { Text = "Use 1x Luck", Color = Theme.Sidebar, Callback = function()
             F.ReadBoostState()
             F.TryUseBoost("2xLuckBoost", true)
@@ -3036,6 +3136,13 @@ local function buildBuyTab(tabBuy)
         { Text = "Use 1x 2xCoins", Color = Theme.Sidebar, Callback = function()
             F.ReadBoostState()
             F.TryUseBoost("2xCoinsBoost", true)
+            refreshUI()
+        end },
+        { Text = "Use All Owned", Color = Theme.Green, Callback = function()
+            F.ReadBoostState()
+            table.clear(State.BoostUseCooldowns)
+            State.ManualUseAllBoosts = true
+            F.ProcessBoostUseTick()
             refreshUI()
         end },
     })
@@ -3515,6 +3622,8 @@ local function buildUI()
     local sg = Instance.new("ScreenGui")
     sg.Name = "RetroToiletsLobbyHub"
     sg.ResetOnSpawn = false
+    sg.IgnoreGuiInset = true
+    pcall(function() sg.ScreenInsets = Enum.ScreenInsets.None end)
     sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     sg.Parent = guiParent
     UI.ScreenGui = sg
@@ -3607,7 +3716,15 @@ local function buildUI()
             if not State.Unloaded then updateAllCanvases() end
         end)
     end
-    trackConn(uiScale:GetPropertyChangedSignal("Scale"):Connect(updateAllCanvases))
+    trackConn(uiScale:GetPropertyChangedSignal("Scale"):Connect(UI.UpdateAllCanvases))
+
+    local function getSafeInsets()
+        local ok, tl, br = pcall(function() return GuiService:GetGuiInset() end)
+        if ok and typeof(tl) == "Vector2" and typeof(br) == "Vector2" then
+            return tl, br
+        end
+        return Vector2.zero, Vector2.zero
+    end
 
     local function getLayoutBounds()
         local cam = workspace.CurrentCamera
@@ -3616,19 +3733,31 @@ local function buildUI()
         return cSize, 0
     end
 
-    local function clampPosition(rawX, rawY)
-        local cSize, minY = getLayoutBounds()
-        local w = (State.Minimized and MIN_W or BASE_W) * uiScale.Scale
-        local h = (State.Minimized and MIN_H or BASE_H) * uiScale.Scale
-        local maxX = math.max(0, cSize.X - math.min(w, cSize.X))
-        local maxY = math.max(minY, cSize.Y - math.min(h, cSize.Y))
-        return math.clamp(rawX, 0, maxX), math.clamp(rawY, minY, maxY)
+    local function clampPosition(rawX, rawY, keepFullBody)
+        local cSize = getLayoutBounds()
+        local scale = uiScale.Scale
+        local w = (State.Minimized and MIN_W or BASE_W) * scale
+        local h = (State.Minimized and MIN_H or BASE_H) * scale
+        if keepFullBody then
+            local maxX = math.max(0, math.floor(cSize.X - math.min(w, cSize.X)))
+            local maxY = math.max(0, math.floor(cSize.Y - math.min(h, cSize.Y)))
+            return math.clamp(rawX, 0, maxX), math.clamp(rawY, 0, maxY)
+        end
+        local topH = 40 * scale
+        local keepRight = math.min(w, math.max(150 * scale, 126))
+        local minX = math.min(0, math.floor(keepRight - w))
+        local maxX = math.max(0, math.floor(cSize.X - math.min(w, cSize.X) + 6 * scale))
+        local maxY = math.max(0, math.floor(cSize.Y - math.min(topH, cSize.Y)))
+        return math.clamp(rawX, minX, maxX), math.clamp(rawY, 0, maxY)
     end
 
-    local function updateResponsiveLayout(centerFirstTime)
-        local cSize, minY = getLayoutBounds()
-        local availW = math.max(220, cSize.X - 8)
-        local availH = math.max(160, cSize.Y - 8)
+    local function updateResponsiveLayout(centerFirstTime, forceFullBody)
+        local cSize = getLayoutBounds()
+        local tl, br = getSafeInsets()
+        local padX = State.Minimized and 8 or (tl.X + br.X + 8)
+        local padY = State.Minimized and 8 or (tl.Y + br.Y + 8)
+        local availW = math.max(220, cSize.X - padX)
+        local availH = math.max(120, cSize.Y - padY)
         local targetW = State.Minimized and MIN_W or BASE_W
         local targetH = State.Minimized and MIN_H or BASE_H
         local minScale = State.Minimized and 0.75 or 0.35
@@ -3636,15 +3765,17 @@ local function buildUI()
         uiScale.Scale = newScale
 
         if centerFirstTime then
-            local cx = math.floor((cSize.X - targetW * newScale) * 0.5)
-            local cy = math.floor(minY + (availH - targetH * newScale) * 0.5)
-            local fx, fy = clampPosition(cx, cy)
+            local safeW = math.max(220, cSize.X - tl.X - br.X)
+            local safeH = math.max(160, cSize.Y - tl.Y - br.Y)
+            local cx = math.floor(tl.X + (safeW - targetW * newScale) * 0.5)
+            local cy = math.floor(tl.Y + (safeH - targetH * newScale) * 0.5)
+            local fx, fy = clampPosition(cx, cy, true)
             main.Position = UDim2.fromOffset(fx, fy)
         else
-            local fx, fy = clampPosition(main.Position.X.Offset, main.Position.Y.Offset)
+            local fx, fy = clampPosition(main.Position.X.Offset, main.Position.Y.Offset, forceFullBody == true)
             main.Position = UDim2.fromOffset(fx, fy)
         end
-        updateAllCanvases()
+        UI.UpdateAllCanvases()
     end
 
     local function bindViewportListener()
@@ -3685,7 +3816,7 @@ local function buildUI()
         leftEdge.Visible = not State.Minimized
         minBtn.Text = State.Minimized and "Open" or "Min"
         main.Size = UDim2.fromOffset(State.Minimized and MIN_W or BASE_W, State.Minimized and MIN_H or BASE_H)
-        updateResponsiveLayout(false)
+        updateResponsiveLayout(false, not State.Minimized)
     end)
 
     local activeDragInput, dragStart, startPos = nil, nil, nil
@@ -3706,6 +3837,13 @@ local function buildUI()
 
     trackConn(UserInputService.InputChanged:Connect(function(inp)
         if not activeDragInput then return end
+        if activeDragInput.UserInputType == Enum.UserInputType.MouseButton1 then
+            local okPress, isDown = pcall(UserInputService.IsMouseButtonPressed, UserInputService, Enum.UserInputType.MouseButton1)
+            if okPress and not isDown then
+                activeDragInput = nil
+                return
+            end
+        end
         if inp == activeDragInput and inp.UserInputState == Enum.UserInputState.Cancel then
             activeDragInput = nil
             return
@@ -3714,7 +3852,7 @@ local function buildUI()
         local isTouchDrag = (activeDragInput.UserInputType == Enum.UserInputType.Touch and inp == activeDragInput)
         if isMouseDrag or isTouchDrag then
             local d = inp.Position - dragStart
-            local fx, fy = clampPosition(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y)
+            local fx, fy = clampPosition(startPos.X.Offset + d.X, startPos.Y.Offset + d.Y, false)
             main.Position = UDim2.fromOffset(fx, fy)
         end
     end))
@@ -3989,21 +4127,87 @@ local function processLiftTick()
     end
 end
 
+local function isBoostAutoUseWanted(boostId)
+    if State.ManualUseAllBoosts or SharedConfig.AutoUseAllBoosts then
+        return true
+    end
+    if boostId == "2xLuckBoost" and SharedConfig.AutoUseLuckBoost then
+        return true
+    end
+    if boostId == "2xCoinsBoost" and SharedConfig.AutoUseCoinsBoost then
+        return true
+    end
+    return false
+end
+
+function F.ProcessBoostUseTick()
+    if State.Unloaded then return end
+    if not (State.ManualUseAllBoosts or SharedConfig.AutoUseAllBoosts or SharedConfig.AutoUseLuckBoost or SharedConfig.AutoUseCoinsBoost) then
+        return
+    end
+    if not resolveEventId("UseTimedBoost") then
+        State.BoostBuyStatusText = "UseTimedBoost remote unavailable"
+        return
+    end
+
+    F.SyncBoostInflightFromServer()
+    local now = os.clock()
+    if (now - State.LastBoostUseAt) < Config.BoostUseInterval then return end
+
+    local list = State.ActiveBoostIds
+    local n = #list
+    for offset = 1, n do
+        local idx = ((State.BoostUseRotateIdx + offset - 1) % n) + 1
+        local boostId = list[idx]
+        if isBoostAutoUseWanted(boostId) then
+            local owned = State.BoostInv[boostId] or 0
+            local inf = getBoostInflight(boostId)
+            if (owned - inf.Count) > 0 and now >= (State.BoostUseCooldowns[boostId] or 0) then
+                if F.TryUseBoost(boostId, false) then
+                    State.BoostUseRotateIdx = idx
+                    refreshUI()
+                    return
+                end
+            end
+        end
+    end
+
+    if State.ManualUseAllBoosts then
+        local anyServerOwned = false
+        local anyPendingOrReady = false
+        for _, boostId in ipairs(list) do
+            local owned = State.BoostInv[boostId] or 0
+            if owned > 0 then
+                anyServerOwned = true
+                local inf = getBoostInflight(boostId)
+                if inf.Count > 0 or now >= (State.BoostUseCooldowns[boostId] or 0) then
+                    anyPendingOrReady = true
+                    break
+                end
+            end
+        end
+        if not anyServerOwned then
+            State.ManualUseAllBoosts = false
+            State.BoostBuyStatusText = "All owned boosts activated!"
+            refreshUI()
+        elseif not anyPendingOrReady then
+            State.ManualUseAllBoosts = false
+            State.BoostBuyStatusText = "Boost use paused (server cooldown/cap)"
+            refreshUI()
+        end
+    end
+end
+
 local function processBuyTick()
     if State.Unloaded then return end
 
     if not SharedConfig.AutoBuyEventCrates then
         State.BuyStatusText = "Idle"
     end
-    if not (SharedConfig.AutoBuyLuckBoost or SharedConfig.AutoBuyCoinsBoost or SharedConfig.AutoUseLuckBoost or SharedConfig.AutoUseCoinsBoost) then
+    if not (SharedConfig.AutoBuyLuckBoost or SharedConfig.AutoBuyCoinsBoost
+        or SharedConfig.AutoUseAllBoosts or SharedConfig.AutoUseLuckBoost
+        or SharedConfig.AutoUseCoinsBoost or State.ManualUseAllBoosts) then
         State.BoostBuyStatusText = "Idle"
-    end
-
-    if SharedConfig.AutoUseLuckBoost then
-        F.TryUseBoost("2xLuckBoost", false)
-    end
-    if SharedConfig.AutoUseCoinsBoost then
-        F.TryUseBoost("2xCoinsBoost", false)
     end
 
     if not (SharedConfig.AutoBuyEventCrates or SharedConfig.AutoBuyLuckBoost or SharedConfig.AutoBuyCoinsBoost) then
@@ -4103,6 +4307,7 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     LoopTimers.SummonElapsed += dt
     LoopTimers.LiftElapsed += dt
     LoopTimers.BuyElapsed += dt
+    LoopTimers.BoostUseElapsed += dt
     LoopTimers.ClaimElapsed += dt
     LoopTimers.TradeElapsed += dt
 
@@ -4138,6 +4343,11 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     if LoopTimers.BuyElapsed >= 0.45 then
         LoopTimers.BuyElapsed = 0
         processBuyTick()
+    end
+
+    if LoopTimers.BoostUseElapsed >= Config.BoostUseInterval then
+        LoopTimers.BoostUseElapsed = 0
+        F.ProcessBoostUseTick()
     end
 
     if LoopTimers.ClaimElapsed >= 0.30 then
