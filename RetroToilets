@@ -2067,25 +2067,23 @@ function F.BuildUI()
         local cam = workspace.CurrentCamera
         local vp = (cam and cam.ViewportSize) or Vector2.new(1280, 720)
         local cSize = (sg.AbsoluteSize.X >= 10 and sg.AbsoluteSize.Y >= 10) and sg.AbsoluteSize or vp
-        local topInset = S.GuiService:GetGuiInset().Y
-        local minY = math.max(6, topInset - sg.AbsolutePosition.Y + 6)
-        return cSize, minY
+        return cSize, 0
     end
 
     local function clampPosition(rawX, rawY)
         local cSize, minY = getLayoutBounds()
         local w = (minimized and MIN_W or BASE_W) * uiScale.Scale
         local h = (minimized and MIN_H or BASE_H) * uiScale.Scale
-        local maxX = math.max(6, cSize.X - w - 6)
-        local maxY = math.max(minY, cSize.Y - h - 6)
-        return math.clamp(rawX, 6, maxX), math.clamp(rawY, minY, maxY)
+        local maxX = math.max(0, cSize.X - math.min(w, cSize.X))
+        local maxY = math.max(minY, cSize.Y - math.min(h, cSize.Y))
+        return math.clamp(rawX, 0, maxX), math.clamp(rawY, minY, maxY)
     end
 
     local function updateResponsiveLayout(centerFirstTime)
         local cSize, minY = getLayoutBounds()
-        local availW = math.max(240, cSize.X - 16)
-        local availH = math.max(180, cSize.Y - minY - 8)
-        local newScale = math.clamp(math.min(1, availW / BASE_W, availH / BASE_H), 0.50, 1)
+        local availW = math.max(220, cSize.X - 8)
+        local availH = math.max(160, cSize.Y - 8)
+        local newScale = math.clamp(math.min(1, availW / BASE_W, availH / BASE_H), 0.35, 1)
         uiScale.Scale = newScale
 
         if centerFirstTime then
