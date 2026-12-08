@@ -41,6 +41,11 @@ local Controller = {
 }
 ENV.LegacyTDMacroHub = Controller
 
+task.wait(3)
+if ENV.__TORETO_HUB_SEQ ~= myHubSeq or not Controller.Running then
+    return
+end
+
 -- ============================================================================
 -- 1. FIXED EMBEDDED HASH (REPAIRED PRIME SIEVE - ZERO FREEZE)
 -- ============================================================================
@@ -523,6 +528,8 @@ local State = {
     NilIdentifier = "B",
     MatchGuidObj = nil,
     GameTimeValObj = nil,
+    BridgeInitialized = false,
+    BridgeEventReady = false,
     HashCache = {},
     HashCacheGuid = "",
     HashCacheTime = -1,
@@ -540,8 +547,9 @@ local State = {
     MatchStartClock = os.clock(),
     LastRecordedMatchTime = 0,
     LastActionClock = 0,
-    BridgeStatusText = "Checking...",
+    BridgeStatusText = "Waiting RS...",
     Timers = {
+        BridgeInit = 0,
         Vote = 0,
         SkipWave = 0,
         SkipSync = 0,
@@ -1033,18 +1041,47 @@ function F.BindInboundEvent(eventName, callback)
     F.TrackBridgeConn(State.IdStorage.ChildAdded:Connect(attach))
 end
 
+function F.ClearBridgeConnections()
+    for _, c in ipairs(Controller.BridgeConnections) do
+        pcall(function() c:Disconnect() end)
+    end
+    table.clear(Controller.BridgeConnections)
+    table.clear(State.InboundHandlers)
+    table.clear(State.OutboundQueue)
+end
+
 function F.InitNetwork()
-    State.DataRemote = S.ReplicatedStorage:WaitForChild("dataRemoteEvent", 15)
-    State.IdStorage = S.ReplicatedStorage:WaitForChild("identifierStorage", 15)
-    State.MatchGuidObj = S.ReplicatedStorage:WaitForChild("MatchGuid", 15)
-    State.GameTimeValObj = S.ReplicatedStorage:WaitForChild("GameTimeVal", 15)
-    if not (State.DataRemote and State.IdStorage and State.MatchGuidObj and State.GameTimeValObj) then
-        State.BridgeStatusText = "Missing RS"
+    if State.BridgeInitialized then
+        return true
+    end
+
+    local dataRemote = S.ReplicatedStorage:FindFirstChild("dataRemoteEvent")
+    local idStorage = S.ReplicatedStorage:FindFirstChild("identifierStorage")
+    local matchGuid = S.ReplicatedStorage:FindFirstChild("MatchGuid")
+    local gameTimeVal = S.ReplicatedStorage:FindFirstChild("GameTimeVal")
+    if not (dataRemote and idStorage and matchGuid and gameTimeVal) then
+        State.BridgeInitialized = false
+        State.BridgeEventReady = false
+        State.BridgeStatusText = "Waiting RS..."
         return false
     end
 
-    local nilObj = State.IdStorage:WaitForChild("NilIdentifier", 10)
-    if nilObj and nilObj:IsA("StringValue") then State.NilIdentifier = nilObj.Value end
+    F.ClearBridgeConnections()
+    State.DataRemote = dataRemote
+    State.IdStorage = idStorage
+    State.MatchGuidObj = matchGuid
+    State.GameTimeValObj = gameTimeVal
+    State.BridgeInitialized = true
+
+    local nilObj = idStorage:FindFirstChild("NilIdentifier")
+    if nilObj and nilObj:IsA("StringValue") then
+        State.NilIdentifier = nilObj.Value
+    end
+    F.TrackBridgeConn(idStorage.ChildAdded:Connect(function(child)
+        if child and child.Name == "NilIdentifier" and child:IsA("StringValue") then
+            State.NilIdentifier = child.Value
+        end
+    end))
 
     F.TrackBridgeConn(S.RunService.PostSimulation:Connect(function()
         if not Controller.Running then return end
@@ -1070,7 +1107,8 @@ function F.InitNetwork()
         end
     end))
 
-    F.BindInboundEvent("ShowMatchFinishStat", function(_, _, _, _, _, _, won)
+    F.BindInboundEvent("ShowMatchFinishStat", function(...)
+        local won = select(9, ...)
         State.MatchEnded = true
         State.MatchFinishShownAt = State.MatchFinishShownAt or os.clock()
         if MacroState.IsRecording then F.StopRecording() end
@@ -1090,7 +1128,13 @@ function F.InitNetwork()
     end)
 
     local testId = F.ResolveEventId("PlaceTroop")
-    State.BridgeStatusText = testId and ("Wire OK (" .. testId .. ")") or "Wire Pending"
+    if testId then
+        State.BridgeEventReady = true
+        State.BridgeStatusText = "Wire OK (" .. testId .. ")"
+    else
+        State.BridgeEventReady = false
+        State.BridgeStatusText = "Wire Pending"
+    end
     return true
 end
 
@@ -1653,6 +1697,13 @@ function F.ExecuteMacroStep(step)
     return true
 end
 
+local STEP_REMOTE_MAP = {
+    Place = "PlaceTroop",
+    Upgrade = "UpgradeTroop",
+    Target = "ChangeTargetting",
+    Sell = "SellTroop",
+}
+
 function F.StartPlayback()
     if #MacroState.Steps == 0 then
         F.SetStatus("No macro steps")
@@ -1688,13 +1739,25 @@ function F.StartPlayback()
                 State.StepsDirty = true
                 break
             end
-            local ok, done = pcall(F.ExecuteMacroStep, MacroState.Steps[stepIdx])
+            local stepObj = MacroState.Steps[stepIdx]
+            local reqEvent = stepObj and STEP_REMOTE_MAP[stepObj.Type]
+            if (not State.BridgeInitialized) or (reqEvent and not F.ResolveEventId(reqEvent)) then
+                F.SetStatus(State.BridgeInitialized and ("Waiting Wire: " .. reqEvent) or "Waiting RS...")
+                task.wait(0.35)
+                continue
+            end
+            local ok, done = pcall(F.ExecuteMacroStep, stepObj)
             if not Controller.Running or not MacroState.IsPlaying then break end
             if ok and done then
                 MacroState.CurrentStep += 1
                 MacroState.StepFailCount = 0
                 State.StepsDirty = true
             else
+                if (not State.BridgeInitialized) or (reqEvent and not F.ResolveEventId(reqEvent)) then
+                    F.SetStatus(State.BridgeInitialized and ("Waiting Wire: " .. reqEvent) or "Waiting RS...")
+                    task.wait(0.35)
+                    continue
+                end
                 MacroState.StepFailCount += 1
                 if MacroState.StepFailCount >= 8 then
                     MacroState.CurrentStep += 1
@@ -1800,26 +1863,86 @@ function F.GetTargetDifficulty()
     return Config.TargetDifficulty
 end
 
-function F.SafeClickPlayAgainButton()
+function F.GetMatchFinishRefs()
     local pg = State.LocalPlayer and State.LocalPlayer:FindFirstChild("PlayerGui")
     local matchGui = pg and pg:FindFirstChild("Match")
     local finishGui = matchGui and matchGui:FindFirstChild("MatchFinish")
-    local endOpts = finishGui and finishGui:FindFirstChild("MatchFinishFrame") and finishGui.MatchFinishFrame:FindFirstChild("EndOptions")
-    local paBtn = endOpts and endOpts:FindFirstChild("PlayAgain") and endOpts.PlayAgain:FindFirstChild("ButtonFrame") and endOpts.PlayAgain.ButtonFrame:FindFirstChild("PlayAgainButton")
-    if not (paBtn and paBtn:IsA("GuiButton") and paBtn.Visible and finishGui.Visible) then
+    local finishFrame = finishGui and finishGui:FindFirstChild("MatchFinishFrame")
+    local endOpts = finishFrame and finishFrame:FindFirstChild("EndOptions")
+    local paFrame = endOpts and endOpts:FindFirstChild("PlayAgain")
+    local paBtn = paFrame and paFrame:FindFirstChild("ButtonFrame") and paFrame.ButtonFrame:FindFirstChild("PlayAgainButton")
+    local lobbyFrame = endOpts and endOpts:FindFirstChild("ReturnToLobby")
+    local afterStatus = finishFrame and finishFrame:FindFirstChild("AfterMatchStatus")
+    return matchGui, finishGui, finishFrame, endOpts, paBtn, lobbyFrame, afterStatus
+end
+
+function F.IsPlayAgainActive()
+    local _, finishGui, _, _, paBtn, lobbyFrame, afterStatus = F.GetMatchFinishRefs()
+    if not (finishGui and finishGui:IsA("GuiObject") and finishGui.Visible) then
         return false
     end
-    if paBtn.Text == "Cancel Play Again" then
+    if lobbyFrame and lobbyFrame:IsA("GuiObject") and lobbyFrame.Visible == false then
         return true
     end
+    if afterStatus and afterStatus:IsA("GuiObject") and afterStatus.Visible == true then
+        return true
+    end
+    if paBtn and (paBtn:IsA("TextButton") or paBtn:IsA("TextLabel")) and paBtn.Text == "Cancel Play Again" then
+        return true
+    end
+    return false
+end
+
+function F.SafeClickPlayAgainButton()
+    local matchGui, finishGui, _, _, paBtn = F.GetMatchFinishRefs()
+    if not (paBtn and paBtn:IsA("GuiButton") and paBtn.Visible and finishGui and finishGui:IsA("GuiObject") and finishGui.Visible) then
+        return false
+    end
+    if F.IsPlayAgainActive() then
+        return true
+    end
+
+    if type(firesignal) == "function" then
+        pcall(firesignal, paBtn.Activated)
+    end
+    if not F.IsPlayAgainActive() and type(getconnections) == "function" then
+        local okConns, conns = pcall(getconnections, paBtn.Activated)
+        if okConns and type(conns) == "table" then
+            for _, conn in ipairs(conns) do
+                if conn then
+                    if type(conn.Fire) == "function" then
+                        pcall(conn.Fire, conn)
+                    elseif type(conn.Function) == "function" then
+                        pcall(conn.Function)
+                    end
+                end
+            end
+        end
+    end
+
+    task.wait(0.08)
+    if F.IsPlayAgainActive() then
+        return true
+    end
+
+    local inset = (matchGui and matchGui:IsA("ScreenGui") and matchGui.IgnoreGuiInset) and Vector2.zero or S.GuiService:GetGuiInset()
+    local center = paBtn.AbsolutePosition + (paBtn.AbsoluteSize * 0.5) + inset
+    local prevEnabled = UI.ScreenGui and UI.ScreenGui.Enabled
+    if UI.ScreenGui then
+        UI.ScreenGui.Enabled = false
+    end
     local ok = pcall(function()
-        local inset = S.GuiService:GetGuiInset()
-        local center = paBtn.AbsolutePosition + (paBtn.AbsoluteSize * 0.5) + inset
         S.VirtualInputManager:SendMouseButtonEvent(center.X, center.Y, 0, true, game, 1)
         task.wait(0.05)
         S.VirtualInputManager:SendMouseButtonEvent(center.X, center.Y, 0, false, game, 1)
     end)
-    return ok
+    if UI.ScreenGui then
+        UI.ScreenGui.Enabled = (prevEnabled ~= false)
+    end
+    if ok then
+        task.wait(0.10)
+    end
+    return F.IsPlayAgainActive()
 end
 
 function F.StartAutomationLoops()
@@ -1835,6 +1958,28 @@ function F.StartAutomationLoops()
     F.SpawnLoop(function()
         while Controller.Running do
             local now = os.clock()
+
+            if not State.TroopDatas and S.ReplicatedStorage:FindFirstChild("FrameworkDependencies") then
+                F.InitGameData()
+            end
+
+            if not State.BridgeInitialized and (now - State.Timers.BridgeInit >= 1.0) then
+                State.Timers.BridgeInit = now
+                if F.InitNetwork() then
+                    F.SyncEquippedTroops()
+                    local mdInit = S.ReplicatedStorage:FindFirstChild("MatchData")
+                    local waveInit = mdInit and mdInit:FindFirstChild("CurrentWave") and tonumber(mdInit.CurrentWave.Value) or 0
+                    if Config.AutoPlayMacro and #MacroState.Steps > 0 and waveInit >= 1 and not MacroState.IsPlaying and not MacroState.IsRecording and not State.MatchEnded then
+                        F.StartPlayback()
+                    end
+                end
+            elseif State.BridgeInitialized and not State.BridgeEventReady then
+                local testId = F.ResolveEventId("PlaceTroop")
+                if testId then
+                    State.BridgeEventReady = true
+                    State.BridgeStatusText = "Wire OK (" .. testId .. ")"
+                end
+            end
 
             if Config.SyncNoSkipMultiAcc and isfile and readfile and (now - State.Timers.SkipSync >= 1.0) then
                 State.Timers.SkipSync = now
@@ -1886,6 +2031,8 @@ function F.StartAutomationLoops()
                     if finishGui.Visible then
                         State.MatchEnded = true
                         State.MatchFinishShownAt = State.MatchFinishShownAt or now
+                        if MacroState.IsRecording then F.StopRecording() end
+                        if MacroState.IsPlaying then F.StopPlayback() end
                     elseif State.MatchEnded and curWave == 0 and curTimer < 10 then
                         State.MatchEnded = false
                         State.EndActionSentForMatch = false
@@ -1931,16 +2078,25 @@ function F.StartAutomationLoops()
                 end
 
                 if State.MatchEnded and not State.EndActionSentForMatch and Config.AutoEndAction ~= "None" then
-                    if State.MatchFinishShownAt and (now - State.MatchFinishShownAt >= Config.AutoEndDelay) and (now - State.Timers.EndAction >= 1.5) then
+                    if Config.AutoEndAction == "PlayAgain" and F.IsPlayAgainActive() then
+                        State.EndActionSentForMatch = true
+                        F.SetStatus("Auto PlayAgain (Active)")
+                    elseif State.MatchFinishShownAt and (now - State.MatchFinishShownAt >= Config.AutoEndDelay) and (now - State.Timers.EndAction >= 2.0) then
                         State.Timers.EndAction = now
                         if Config.AutoEndAction == "PlayAgain" then
                             if F.ResolveEventId("PlayMatchAgain") then
                                 F.FireEvent("PlayMatchAgain")
-                                State.EndActionSentForMatch = true
                                 F.SetStatus("Auto PlayAgain (Remote)")
+                                task.delay(0.35, function()
+                                    if Controller.Running and State.MatchEnded and F.IsPlayAgainActive() then
+                                        State.EndActionSentForMatch = true
+                                    end
+                                end)
                             elseif F.SafeClickPlayAgainButton() then
                                 State.EndActionSentForMatch = true
                                 F.SetStatus("Auto PlayAgain (Safe UI Click)")
+                            else
+                                F.SetStatus("Auto PlayAgain (Retrying...)")
                             end
                         elseif Config.AutoEndAction == "Lobby" then
                             if F.FireEvent("TeleportToLobby") then
@@ -2792,13 +2948,14 @@ end
 function Controller:Unload()
     if not self.Running then return end
     self.Running = false
+    State.BridgeInitialized = false
+    State.BridgeEventReady = false
     MacroState.IsRecording = false
     MacroState.IsPlaying = false
     F.ClearRecordConnections()
     for _, c in ipairs(self.Connections) do pcall(function() c:Disconnect() end) end
     table.clear(self.Connections)
-    for _, c in ipairs(self.BridgeConnections) do pcall(function() c:Disconnect() end) end
-    table.clear(self.BridgeConnections)
+    F.ClearBridgeConnections()
     for _, th in ipairs(self.Threads) do pcall(task.cancel, th) end
     table.clear(self.Threads)
     if UI.ScreenGui then
