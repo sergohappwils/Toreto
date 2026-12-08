@@ -521,10 +521,25 @@ local END_ACTIONS  = { "PlayAgain", "Lobby", "None" }
 local BASE_W, BASE_H = 560, 370
 local MIN_W, MIN_H   = 260, 40
 
-local ROOT_FOLDER      = "LegacyTTD_Macro"
-local MACRO_FOLDER     = ROOT_FOLDER .. "/Macros"
-local CONFIG_FILE      = ROOT_FOLDER .. "/config.json"
-local SHARED_SKIP_FILE = ROOT_FOLDER .. "/shared_skip_waves.txt"
+local ROOT_FOLDER        = "LegacyTTD_Macro"
+local MACRO_FOLDER       = ROOT_FOLDER .. "/Macros"
+local CONFIG_FOLDER      = ROOT_FOLDER .. "/Configs"
+local LEGACY_CONFIG_FILE = ROOT_FOLDER .. "/config.json"
+local SHARED_SKIP_FILE   = ROOT_FOLDER .. "/shared_skip_waves.txt"
+
+local function getPlayerConfigKey()
+    if LocalPlayer then
+        if type(LocalPlayer.UserId) == "number" and LocalPlayer.UserId > 0 then
+            return tostring(LocalPlayer.UserId)
+        end
+        if type(LocalPlayer.Name) == "string" and LocalPlayer.Name ~= "" then
+            return LocalPlayer.Name:gsub("[\\/:*?\"<>|%c%s]", "_")
+        end
+    end
+    return "Default"
+end
+
+local CONFIG_FILE = CONFIG_FOLDER .. "/" .. getPlayerConfigKey() .. ".json"
 
 local BOOST_IDS = { "2xLuckBoost", "2xCoinsBoost" }
 local BOOST_DISPLAY = {
@@ -769,6 +784,7 @@ function F.EnsureFolders()
         if makefolder and isfolder then
             if not isfolder(ROOT_FOLDER) then makefolder(ROOT_FOLDER) end
             if not isfolder(MACRO_FOLDER) then makefolder(MACRO_FOLDER) end
+            if not isfolder(CONFIG_FOLDER) then makefolder(CONFIG_FOLDER) end
         end
     end)
 end
@@ -792,6 +808,10 @@ function F.SaveSharedConfig()
                 end
             end
             for k, v in pairs(SharedConfig) do out[k] = v end
+            if LocalPlayer then
+                out._PlayerName = LocalPlayer.Name
+                out._UserId = LocalPlayer.UserId
+            end
             writefile(CONFIG_FILE, HttpService:JSONEncode(out))
             if SharedConfig.SyncNoSkipMultiAcc then
                 writefile(SHARED_SKIP_FILE, tostring(SharedConfig.NoSkipWaves or ""))
@@ -802,8 +822,16 @@ end
 
 function F.LoadSharedConfig()
     pcall(function()
-        if isfile and readfile and isfile(CONFIG_FILE) then
-            local ok, decoded = pcall(HttpService.JSONDecode, HttpService, readfile(CONFIG_FILE))
+        local sourceFile = nil
+        if isfile and readfile then
+            if isfile(CONFIG_FILE) then
+                sourceFile = CONFIG_FILE
+            elseif isfile(LEGACY_CONFIG_FILE) then
+                sourceFile = LEGACY_CONFIG_FILE
+            end
+        end
+        if sourceFile then
+            local ok, decoded = pcall(HttpService.JSONDecode, HttpService, readfile(sourceFile))
             if ok and type(decoded) == "table" then
                 for k, def in pairs(DefaultSharedConfig) do
                     if decoded[k] ~= nil and typeof(decoded[k]) == typeof(def) then
