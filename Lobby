@@ -22,8 +22,16 @@ end
 ENV.__TORETO_LOBBY_GAME = game
 ENV.__TORETO_LOBBY_AT = nowClk
 
+local myLobbySeq = (ENV.__TORETO_LOBBY_SEQ or 0) + 1
+ENV.__TORETO_LOBBY_SEQ = myLobbySeq
+
 if ENV.RetroToiletsLobbyHub and type(ENV.RetroToiletsLobbyHub.Unload) == "function" then
     pcall(function() ENV.RetroToiletsLobbyHub:Unload() end)
+end
+
+task.wait(3)
+if ENV.__TORETO_LOBBY_SEQ ~= myLobbySeq then
+    return
 end
 
 -- ============================================================================
@@ -640,8 +648,10 @@ local State = {
     BoostBuyCount = 0,
     ClaimCount = 0,
     LastUnitText = "",
+    WireInitialized = false,
     WireReady = false,
     WireStatus = "Connecting Wire...",
+    LastWireRetryAt = 0,
     StatusText = "Idle",
     SyncText = "Game UI Sync: Waiting...",
     LiftStatusText = "Idle",
@@ -736,6 +746,7 @@ local State = {
 local LoopTimers = {
     SummonElapsed = 0,
     SyncElapsed = 0,
+    WireRetryElapsed = 0,
     LiftElapsed = 0,
     BuyElapsed = 0,
     BoostUseElapsed = 0,
@@ -744,6 +755,7 @@ local LoopTimers = {
 }
 
 local Connections = {}
+local WireConnections = {}
 local GameSyncHooks = {}
 local F = {}
 local UIH = {}
@@ -761,6 +773,20 @@ local UI = {
 local function trackConn(conn)
     if conn then table.insert(Connections, conn) end
     return conn
+end
+
+local function trackWireConn(conn)
+    if conn then table.insert(WireConnections, conn) end
+    return conn
+end
+
+local function clearWireConnections()
+    for i = #WireConnections, 1, -1 do
+        local conn = WireConnections[i]
+        if conn and conn.Connected then pcall(function() conn:Disconnect() end) end
+        WireConnections[i] = nil
+    end
+    table.clear(State.InboundHandlers)
 end
 
 trackConn(LocalPlayer.CharacterAdded:Connect(function(character)
@@ -1107,7 +1133,7 @@ local function bindInboundRaw(rawName, mode, callback)
     end
     local existing = State.IdStorage:FindFirstChild(hashed)
     if existing then attach(existing) end
-    trackConn(State.IdStorage.ChildAdded:Connect(attach))
+    trackWireConn(State.IdStorage.ChildAdded:Connect(attach))
 end
 
 local function bindInboundEvent(eventName, callback)
@@ -1207,21 +1233,44 @@ local function fetchPlayerReplica()
 end
 
 local function initNetworkWire()
-    State.DataRemote = ReplicatedStorage:WaitForChild("dataRemoteEvent", 15)
-    State.IdStorage = ReplicatedStorage:WaitForChild("identifierStorage", 15)
-    State.MatchGuidObj = ReplicatedStorage:WaitForChild("MatchGuid", 15)
-    State.GameTimeValObj = ReplicatedStorage:WaitForChild("GameTimeVal", 15)
+    if State.Unloaded then return false end
+    if State.WireInitialized
+        and State.DataRemote and State.DataRemote.Parent
+        and State.IdStorage and State.IdStorage.Parent
+        and State.MatchGuidObj and State.MatchGuidObj.Parent
+        and State.GameTimeValObj and State.GameTimeValObj.Parent then
+        return true
+    end
+
+    State.LastWireRetryAt = os.clock()
+    clearWireConnections()
+    State.WireInitialized = false
+
+    State.DataRemote = ReplicatedStorage:FindFirstChild("dataRemoteEvent")
+    State.IdStorage = ReplicatedStorage:FindFirstChild("identifierStorage")
+    State.MatchGuidObj = ReplicatedStorage:FindFirstChild("MatchGuid")
+    State.GameTimeValObj = ReplicatedStorage:FindFirstChild("GameTimeVal")
 
     if not (State.DataRemote and State.IdStorage and State.MatchGuidObj and State.GameTimeValObj) then
         State.WireReady = false
-        State.WireStatus = "Wire Missing RS"
+        State.WireStatus = "Wire Missing RS (Retrying)"
         return false
     end
 
-    local nilObj = State.IdStorage:WaitForChild("NilIdentifier", 10)
-    if nilObj and nilObj:IsA("StringValue") then State.NilIdentifier = nilObj.Value end
+    State.WireInitialized = true
 
-    trackConn(RunService.PostSimulation:Connect(function()
+    local nilObj = State.IdStorage:FindFirstChild("NilIdentifier")
+    if nilObj and nilObj:IsA("StringValue") then
+        State.NilIdentifier = nilObj.Value
+    else
+        trackWireConn(State.IdStorage.ChildAdded:Connect(function(ch)
+            if ch and ch.Name == "NilIdentifier" and ch:IsA("StringValue") then
+                State.NilIdentifier = ch.Value
+            end
+        end))
+    end
+
+    trackWireConn(RunService.PostSimulation:Connect(function()
         if State.Unloaded then return end
         local q = State.OutboundQueue
         if #q > 0 and State.DataRemote then
@@ -1231,7 +1280,7 @@ local function initNetworkWire()
         end
     end))
 
-    trackConn(State.DataRemote.OnClientEvent:Connect(function(packetMap)
+    trackWireConn(State.DataRemote.OnClientEvent:Connect(function(packetMap)
         if State.Unloaded or type(packetMap) ~= "table" then return end
         for idChar, payloads in pairs(packetMap) do
             local handlers = State.InboundHandlers[idChar]
@@ -1327,12 +1376,12 @@ local function initNetworkWire()
         for _, t in ipairs(tradesFolder:GetChildren()) do
             parseTradeFolder(t)
         end
-        trackConn(tradesFolder.ChildAdded:Connect(function(t)
+        trackWireConn(tradesFolder.ChildAdded:Connect(function(t)
             task.delay(0.1, function()
                 if not State.Unloaded then parseTradeFolder(t) end
             end)
         end))
-        trackConn(tradesFolder.ChildRemoved:Connect(function(t)
+        trackWireConn(tradesFolder.ChildRemoved:Connect(function(t)
             if State.ActiveTradeFolder == t then
                 State.ActiveTradeFolder = nil
                 State.ActiveTradeSide = nil
@@ -2591,6 +2640,8 @@ end
 local function unloadHub()
     if State.Unloaded then return end
     State.Unloaded = true
+    State.WireInitialized = false
+    clearWireConnections()
     for i = #Connections, 1, -1 do
         local conn = Connections[i]
         if conn and conn.Connected then pcall(function() conn:Disconnect() end) end
@@ -3992,6 +4043,21 @@ end
 -- 7. AUTOMATION PROCESSORS (SUMMON, LIFTS, BUY, CLAIMS, TRADE)
 -- ============================================================================
 local function checkWireReady()
+    if not State.WireInitialized then
+        if (os.clock() - (State.LastWireRetryAt or 0)) < 1.0 then
+            return false
+        end
+        if not initNetworkWire() then
+            return false
+        end
+        if next(State.CurrenciesMeta) == nil then
+            F.InitLobbyMetadata()
+        end
+        if State.WireReady then
+            F.DiscoverEventShop()
+            return true
+        end
+    end
     if State.WireReady then return true end
     local s1, s10 = resolveEventId("Summon1"), resolveEventId("Summon10")
     if s1 and s10 then
@@ -4000,6 +4066,7 @@ local function checkWireReady()
         F.DiscoverEventShop()
         return true
     end
+    State.WireStatus = "Waiting for Summon IDs..."
     return false
 end
 
@@ -4330,6 +4397,18 @@ refreshUI()
 
 trackConn(RunService.Heartbeat:Connect(function(dt)
     if State.Unloaded then return end
+
+    if not State.WireInitialized then
+        LoopTimers.WireRetryElapsed += dt
+        if LoopTimers.WireRetryElapsed >= 1.0 then
+            LoopTimers.WireRetryElapsed = 0
+            if checkWireReady() or State.WireInitialized then
+                refreshUI()
+            end
+        end
+    else
+        LoopTimers.WireRetryElapsed = 0
+    end
 
     LoopTimers.SyncElapsed += dt
     LoopTimers.SummonElapsed += dt
