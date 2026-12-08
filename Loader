@@ -55,12 +55,12 @@ pcall(function()
         local matchStr = readfile(DELAY_FILE):match("([%d%.]+)")
         local num = matchStr and tonumber(matchStr, 10)
         if num and num >= 0 and num <= 60 then
-            bootDelay = num
+            bootDelay = math.max(3, num)
         end
     end
 end)
 
-if (fromTeleport or workspace.DistributedGameTime < 12) and bootDelay > 0 then
+if bootDelay > 0 then
     print(string.format("[Toreto Loader] Waiting %ss before launch...", tostring(bootDelay)))
     task.wait(bootDelay)
 end
@@ -134,13 +134,40 @@ if shouldAutoExecute() then
     armTeleportQueue()
 end
 
+local function hasBridgeObjects()
+    return ReplicatedStorage:FindFirstChild("dataRemoteEvent") ~= nil
+        and ReplicatedStorage:FindFirstChild("identifierStorage") ~= nil
+        and ReplicatedStorage:FindFirstChild("MatchGuid") ~= nil
+        and ReplicatedStorage:FindFirstChild("GameTimeVal") ~= nil
+end
+
+local function waitForBridgeObjects(timeoutSec)
+    local deadline = os.clock() + timeoutSec
+    while os.clock() < deadline do
+        if isSuperseded() then
+            return false
+        end
+        if hasBridgeObjects() then
+            return true
+        end
+        task.wait(0.25)
+    end
+    return not isSuperseded()
+end
+
 local function detectPlaceType()
     local lobbyPlaceId = 93712201161812
     local matchPlaceId = 131703399727686
 
     if game.PlaceId == lobbyPlaceId then
+        if not waitForBridgeObjects(10) then
+            return "CANCELLED"
+        end
         return "LOBBY"
     elseif game.PlaceId == matchPlaceId then
+        if not waitForBridgeObjects(12) then
+            return "CANCELLED"
+        end
         return "MATCH"
     end
 
