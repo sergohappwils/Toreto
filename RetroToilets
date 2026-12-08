@@ -1,3 +1,4 @@
+
 if not game:IsLoaded() then
     game.Loaded:Wait()
 end
@@ -562,8 +563,24 @@ State.CurrentCharacter = State.LocalPlayer.Character
 
 local ROOT_FOLDER = "LegacyTTD_Macro"
 local MACRO_FOLDER = ROOT_FOLDER .. "/Macros"
-local CONFIG_FILE = ROOT_FOLDER .. "/config.json"
+local CONFIG_FOLDER = ROOT_FOLDER .. "/Configs"
+local LEGACY_CONFIG_FILE = ROOT_FOLDER .. "/config.json"
 local SHARED_SKIP_FILE = ROOT_FOLDER .. "/shared_skip_waves.txt"
+
+local function getPlayerConfigKey()
+    local lp = State.LocalPlayer
+    if lp then
+        if type(lp.UserId) == "number" and lp.UserId > 0 then
+            return tostring(lp.UserId)
+        end
+        if type(lp.Name) == "string" and lp.Name ~= "" then
+            return lp.Name:gsub("[\\/:*?\"<>|%c%s]", "_")
+        end
+    end
+    return "Default"
+end
+
+local CONFIG_FILE = CONFIG_FOLDER .. "/" .. getPlayerConfigKey() .. ".json"
 
 local DefaultConfig = {
     SelectedMacro = "Default",
@@ -662,6 +679,7 @@ function F.EnsureFolders()
         if makefolder and isfolder then
             if not isfolder(ROOT_FOLDER) then makefolder(ROOT_FOLDER) end
             if not isfolder(MACRO_FOLDER) then makefolder(MACRO_FOLDER) end
+            if not isfolder(CONFIG_FOLDER) then makefolder(CONFIG_FOLDER) end
         end
     end)
 end
@@ -683,6 +701,10 @@ function F.SaveConfig()
             for k, v in pairs(Config) do
                 out[k] = v
             end
+            if State.LocalPlayer then
+                out._PlayerName = State.LocalPlayer.Name
+                out._UserId = State.LocalPlayer.UserId
+            end
             writefile(CONFIG_FILE, S.HttpService:JSONEncode(out))
             if Config.SyncNoSkipMultiAcc then
                 writefile(SHARED_SKIP_FILE, tostring(Config.NoSkipWaves or ""))
@@ -693,8 +715,16 @@ end
 
 function F.LoadConfig()
     pcall(function()
-        if isfile and readfile and isfile(CONFIG_FILE) then
-            local ok, decoded = pcall(S.HttpService.JSONDecode, S.HttpService, readfile(CONFIG_FILE))
+        local sourceFile = nil
+        if isfile and readfile then
+            if isfile(CONFIG_FILE) then
+                sourceFile = CONFIG_FILE
+            elseif isfile(LEGACY_CONFIG_FILE) then
+                sourceFile = LEGACY_CONFIG_FILE
+            end
+        end
+        if sourceFile then
+            local ok, decoded = pcall(S.HttpService.JSONDecode, S.HttpService, readfile(sourceFile))
             if ok and type(decoded) == "table" then
                 for k, def in pairs(DefaultConfig) do
                     if decoded[k] ~= nil and typeof(decoded[k]) == typeof(def) then
