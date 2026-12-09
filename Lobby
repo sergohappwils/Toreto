@@ -533,21 +533,32 @@ local ROOT_FOLDER        = "LegacyTTD_Macro"
 local MACRO_FOLDER       = ROOT_FOLDER .. "/Macros"
 local CONFIG_FOLDER      = ROOT_FOLDER .. "/Configs"
 local LEGACY_CONFIG_FILE = ROOT_FOLDER .. "/config.json"
+local SHARED_MULTI_FILE  = ROOT_FOLDER .. "/shared_config.json"
 local SHARED_SKIP_FILE   = ROOT_FOLDER .. "/shared_skip_waves.txt"
 
 local function getPlayerConfigKey()
-    if LocalPlayer then
-        if type(LocalPlayer.UserId) == "number" and LocalPlayer.UserId > 0 then
-            return tostring(LocalPlayer.UserId)
+    local lp = LocalPlayer or Players.LocalPlayer
+    if lp then
+        if type(lp.UserId) == "number" and lp.UserId > 0 then
+            return tostring(lp.UserId)
         end
-        if type(LocalPlayer.Name) == "string" and LocalPlayer.Name ~= "" then
-            return LocalPlayer.Name:gsub("[\\/:*?\"<>|%c%s]", "_")
+        if type(lp.Name) == "string" and lp.Name ~= "" then
+            return lp.Name:gsub("[\\/:*?\"<>|%c%s]", "_")
         end
     end
     return "Default"
 end
 
-local CONFIG_FILE = CONFIG_FOLDER .. "/" .. getPlayerConfigKey() .. ".json"
+local function getPlayerConfigFile()
+    return CONFIG_FOLDER .. "/" .. getPlayerConfigKey() .. ".json"
+end
+
+local function getActiveConfigFile(sharedTbl)
+    if sharedTbl and sharedTbl.SyncConfigMultiAcc == true then
+        return SHARED_MULTI_FILE
+    end
+    return getPlayerConfigFile()
+end
 
 local BOOST_IDS = { "2xLuckBoost", "2xCoinsBoost" }
 local BOOST_DISPLAY = {
@@ -581,6 +592,7 @@ local DefaultSharedConfig = {
     AutoSkipWaves = true,
     NoSkipWaves = "",
     SyncNoSkipMultiAcc = false,
+    SyncConfigMultiAcc = false,
     AutoSkipIntermission = true,
     AutoEndAction = "PlayAgain",
     AutoEndDelay = 1.5,
@@ -816,6 +828,165 @@ function F.EnsureFolders()
 end
 F.EnsureFolders()
 
+local function tryDecodeJsonFile(path)
+    if not (isfile and readfile and path and isfile(path)) then
+        return false, nil, false
+    end
+    local rawOk, raw = pcall(readfile, path)
+    if not rawOk or type(raw) ~= "string" then
+        return false, nil, true
+    end
+    local trimmed = raw:match("^%s*(.-)%s*$") or ""
+    if trimmed == "" then
+        return false, nil, true
+    end
+    local decOk, decoded = pcall(HttpService.JSONDecode, HttpService, trimmed)
+    if decOk and type(decoded) == "table" then
+        return true, decoded, true
+    end
+    return false, nil, true
+end
+
+local function readJsonWithRetry(path)
+    if not (isfile and readfile and path) then
+        return false, nil, false
+    end
+    local sawFile = false
+    for attempt = 1, 3 do
+        local ok, decoded, exists = tryDecodeJsonFile(path)
+        if exists then sawFile = true end
+        if ok then
+            return true, decoded, true
+        end
+        if attempt < 3 and exists then
+            task.wait(0.05)
+        else
+            break
+        end
+    end
+    local bakPath = path .. ".bak"
+    if isfile(bakPath) then
+        for attempt = 1, 2 do
+            local ok, decoded, exists = tryDecodeJsonFile(bakPath)
+            if exists then sawFile = true end
+            if ok then
+                return true, decoded, true
+            end
+            if attempt < 2 and exists then
+                task.wait(0.05)
+            else
+                break
+            end
+        end
+    end
+    return false, nil, sawFile
+end
+
+local function writeTextAtomic(path, content)
+    if not (writefile and path and type(content) == "string") then
+        return false
+    end
+    local ok = false
+    pcall(function()
+        F.EnsureFolders()
+        local suffix = HttpService:GenerateGUID(false):gsub("-", ""):sub(1, 8)
+        local tmpPath = path .. "." .. suffix .. ".tmp"
+        writefile(tmpPath, content)
+        local verified = true
+        if isfile and readfile and isfile(tmpPath) then
+            local rOk, back = pcall(readfile, tmpPath)
+            if rOk and back ~= content then
+                verified = false
+            end
+        end
+        if verified then
+            writefile(path, content)
+            ok = true
+        end
+        if delfile and isfile and isfile(tmpPath) then
+            pcall(delfile, tmpPath)
+        end
+    end)
+    return ok
+end
+
+local function writeJsonAtomic(path, tbl)
+    if not (writefile and path and type(tbl) == "table") then
+        return false
+    end
+    local encOk, jsonStr = pcall(HttpService.JSONEncode, HttpService, tbl)
+    if not encOk or type(jsonStr) ~= "string" or jsonStr == "" then
+        return false
+    end
+    local ok = false
+    pcall(function()
+        F.EnsureFolders()
+        local suffix = HttpService:GenerateGUID(false):gsub("-", ""):sub(1, 8)
+        local tmpPath = path .. "." .. suffix .. ".tmp"
+        writefile(tmpPath, jsonStr)
+        local verified = true
+        if isfile and readfile and isfile(tmpPath) then
+            local rOk, back = pcall(readfile, tmpPath)
+            if not (rOk and type(back) == "string") then
+                verified = false
+            else
+                local dOk, dec = pcall(HttpService.JSONDecode, HttpService, back)
+                if not (dOk and type(dec) == "table") then
+                    verified = false
+                end
+            end
+        end
+        if verified then
+            if isfile and readfile and isfile(path) then
+                local pOk, prevRaw = pcall(readfile, path)
+                if pOk and type(prevRaw) == "string" and prevRaw ~= "" then
+                    local pdOk, pdTbl = pcall(HttpService.JSONDecode, HttpService, prevRaw)
+                    if pdOk and type(pdTbl) == "table" then
+                        writefile(path .. ".bak", prevRaw)
+                    end
+                end
+            end
+            writefile(path, jsonStr)
+            ok = true
+        end
+        if delfile and isfile and isfile(tmpPath) then
+            pcall(delfile, tmpPath)
+        end
+    end)
+    return ok
+end
+
+local function mergeAndWriteLobbyConfig(path, flagOnly)
+    local ok, existing, existed = readJsonWithRetry(path)
+    if existed and not ok then
+        return false
+    end
+    local out = {}
+    if ok and type(existing) == "table" then
+        for k, v in pairs(existing) do
+            out[k] = v
+        end
+    end
+    if flagOnly then
+        out.SyncConfigMultiAcc = SharedConfig.SyncConfigMultiAcc == true
+    else
+        for k in pairs(DefaultSharedConfig) do
+            out[k] = SharedConfig[k]
+        end
+        for k, v in pairs(SharedConfig) do
+            if type(k) == "string" and k:sub(1, 8) == "AutoSell" and type(v) == "boolean" then
+                out[k] = v
+            end
+        end
+    end
+    local lp = LocalPlayer or Players.LocalPlayer
+    if lp then
+        out._PlayerName = lp.Name
+        out._UserId = lp.UserId
+    end
+    return writeJsonAtomic(path, out)
+end
+
 function F.SaveSharedConfig()
     SharedConfig.Summon900 = State.Check900 == true
     SharedConfig.Summon100 = State.Check100 == true
@@ -824,52 +995,74 @@ function F.SaveSharedConfig()
         SharedConfig["AutoSell" .. key] = val == true
     end
     pcall(function()
-        if writefile then
-            F.EnsureFolders()
-            local out = {}
-            if isfile and readfile and isfile(CONFIG_FILE) then
-                local ok, existing = pcall(HttpService.JSONDecode, HttpService, readfile(CONFIG_FILE))
-                if ok and type(existing) == "table" then
-                    for k, v in pairs(existing) do out[k] = v end
-                end
-            end
-            for k, v in pairs(SharedConfig) do out[k] = v end
-            if LocalPlayer then
-                out._PlayerName = LocalPlayer.Name
-                out._UserId = LocalPlayer.UserId
-            end
-            writefile(CONFIG_FILE, HttpService:JSONEncode(out))
-            if SharedConfig.SyncNoSkipMultiAcc then
-                writefile(SHARED_SKIP_FILE, tostring(SharedConfig.NoSkipWaves or ""))
-            end
+        if not writefile then return end
+        F.EnsureFolders()
+        local playerFile = getPlayerConfigFile()
+        local activeFile = getActiveConfigFile(SharedConfig)
+        mergeAndWriteLobbyConfig(activeFile, false)
+        if activeFile ~= playerFile then
+            mergeAndWriteLobbyConfig(playerFile, true)
+        end
+        mergeAndWriteLobbyConfig(LEGACY_CONFIG_FILE, false)
+        if SharedConfig.SyncNoSkipMultiAcc then
+            writeTextAtomic(SHARED_SKIP_FILE, tostring(SharedConfig.NoSkipWaves or ""))
         end
     end)
 end
 
 function F.LoadSharedConfig()
     pcall(function()
-        local sourceFile = nil
-        if isfile and readfile then
-            if isfile(CONFIG_FILE) then
-                sourceFile = CONFIG_FILE
-            elseif isfile(LEGACY_CONFIG_FILE) then
-                sourceFile = LEGACY_CONFIG_FILE
+        local playerFile = getPlayerConfigFile()
+        local perOk, perTbl = readJsonWithRetry(playerFile)
+        local sharedOk, sharedTbl = readJsonWithRetry(SHARED_MULTI_FILE)
+        local chosen = nil
+
+        if perOk and type(perTbl) == "table" then
+            if perTbl.SyncConfigMultiAcc == true or (perTbl.SyncConfigMultiAcc ~= false and sharedOk and type(sharedTbl) == "table" and sharedTbl.SyncConfigMultiAcc == true) then
+                if sharedOk and type(sharedTbl) == "table" then
+                    chosen = sharedTbl
+                    SharedConfig.SyncConfigMultiAcc = true
+                else
+                    chosen = perTbl
+                end
+            else
+                chosen = perTbl
+            end
+        else
+            local legOk, legTbl = readJsonWithRetry(LEGACY_CONFIG_FILE)
+            if legOk and type(legTbl) == "table" then
+                if (legTbl.SyncConfigMultiAcc == true or (legTbl.SyncConfigMultiAcc ~= false and sharedOk and type(sharedTbl) == "table" and sharedTbl.SyncConfigMultiAcc == true)) and sharedOk and type(sharedTbl) == "table" then
+                    chosen = sharedTbl
+                    SharedConfig.SyncConfigMultiAcc = true
+                else
+                    chosen = legTbl
+                end
+            elseif sharedOk and type(sharedTbl) == "table" then
+                chosen = sharedTbl
             end
         end
-        if sourceFile then
-            local ok, decoded = pcall(HttpService.JSONDecode, HttpService, readfile(sourceFile))
-            if ok and type(decoded) == "table" then
-                for k, def in pairs(DefaultSharedConfig) do
-                    if decoded[k] ~= nil and typeof(decoded[k]) == typeof(def) then
-                        SharedConfig[k] = decoded[k]
-                    end
+
+        if type(chosen) == "table" then
+            for k, def in pairs(DefaultSharedConfig) do
+                if chosen[k] ~= nil and typeof(chosen[k]) == typeof(def) then
+                    SharedConfig[k] = chosen[k]
+                end
+            end
+            for k, v in pairs(chosen) do
+                if type(k) == "string" and k:sub(1, 8) == "AutoSell" and type(v) == "boolean" then
+                    SharedConfig[k] = v
                 end
             end
         end
+
         if SharedConfig.SyncNoSkipMultiAcc and isfile and readfile and isfile(SHARED_SKIP_FILE) then
-            local sharedFilter = readfile(SHARED_SKIP_FILE)
-            if type(sharedFilter) == "string" then
-                SharedConfig.NoSkipWaves = sharedFilter:match("^%s*(.-)%s*$") or ""
+            for attempt = 1, 3 do
+                local rOk, sharedFilter = pcall(readfile, SHARED_SKIP_FILE)
+                if rOk and type(sharedFilter) == "string" then
+                    SharedConfig.NoSkipWaves = sharedFilter:match("^%s*(.-)%s*$") or ""
+                    break
+                end
+                if attempt < 3 then task.wait(0.05) end
             end
         end
     end)
@@ -882,6 +1075,14 @@ function F.LoadSharedConfig()
     end
     State.AutoSell.Mythic = SharedConfig.AutoSellMythic == true
     State.AutoSell.Godly = SharedConfig.AutoSellGodly == true
+    for k, v in pairs(SharedConfig) do
+        if type(k) == "string" and k:sub(1, 8) == "AutoSell" and type(v) == "boolean" then
+            local rarityKey = k:sub(9)
+            if rarityKey ~= "" then
+                State.AutoSell[rarityKey] = v
+            end
+        end
+    end
     UI.HighlightedMacro = tostring(SharedConfig.SelectedMacro or "")
     UI.HighlightedLiftMap = tostring(SharedConfig.SelectedLiftMap or "")
     UI.HighlightedTradeItem = tostring(SharedConfig.SelectedTradeCrate or "")
@@ -1599,7 +1800,7 @@ function F.DiscoverEventCrates()
     end
 
     State.EventCrateOffers = offers
-    if #offers > 0 and (SharedConfig.SelectedEventCrate == "" or not seen[SharedConfig.SelectedEventCrate]) then
+    if #offers > 0 and (type(SharedConfig.SelectedEventCrate) ~= "string" or SharedConfig.SelectedEventCrate == "") then
         SharedConfig.SelectedEventCrate = offers[1].CrateId
     end
     return offers
@@ -2001,37 +2202,20 @@ local function bindGameAutoSellUI()
         local btn = rowFrame and rowFrame:FindFirstChild("OnAndOff")
         if btn and not existingBtn then
             hookedAny = true
-            if isInGameToggleOn(btn) then
-                State.AutoSell[rarityKey] = true
-                if UI.ToggleRefreshers["AutoSell_" .. rarityKey] then
-                    UI.ToggleRefreshers["AutoSell_" .. rarityKey]()
-                end
-            end
-
             GameSyncHooks[rarityKey] = btn
             trackConn(btn:GetPropertyChangedSignal("Text"):Connect(function()
                 if State.Unloaded then return end
-                State.AutoSell[rarityKey] = isInGameToggleOn(btn)
-                F.SaveSharedConfig()
-                if UI.ToggleRefreshers["AutoSell_" .. rarityKey] then
-                    UI.ToggleRefreshers["AutoSell_" .. rarityKey]()
-                end
-                State.SyncText = string.format("Game UI Sync: %d/%d Active", countActiveAutoSell(), #State.ActiveSellKeys)
+                State.SyncText = string.format("Game UI Sync: %d/%d Active (Hub Config)", countActiveAutoSell(), #State.ActiveSellKeys)
             end))
             trackConn(btn:GetPropertyChangedSignal("BackgroundColor3"):Connect(function()
                 if State.Unloaded then return end
-                State.AutoSell[rarityKey] = isInGameToggleOn(btn)
-                F.SaveSharedConfig()
-                if UI.ToggleRefreshers["AutoSell_" .. rarityKey] then
-                    UI.ToggleRefreshers["AutoSell_" .. rarityKey]()
-                end
-                State.SyncText = string.format("Game UI Sync: %d/%d Active", countActiveAutoSell(), #State.ActiveSellKeys)
+                State.SyncText = string.format("Game UI Sync: %d/%d Active (Hub Config)", countActiveAutoSell(), #State.ActiveSellKeys)
             end))
         end
     end
 
     if next(GameSyncHooks) ~= nil then
-        State.SyncText = string.format("Game UI Sync: %d/%d Active", countActiveAutoSell(), #State.ActiveSellKeys)
+        State.SyncText = string.format("Game UI Sync: %d/%d Active (Hub Config)", countActiveAutoSell(), #State.ActiveSellKeys)
         return hookedAny
     end
     return false
@@ -2688,11 +2872,23 @@ local function buildSummonTab(tabSummon)
 
     UIH.AddCustomToggle(cardSum, 2, "900 Summon (10x)", "Summon900",
         function() return State.Check900 end,
-        function(v) State.Check900 = v; refreshUI() end
+        function(v)
+            State.Check900 = v
+            if not State.Check900 and not State.Check100 then
+                State.StatusText = "Idle"
+            end
+            refreshUI()
+        end
     )
     UIH.AddCustomToggle(cardSum, 3, "100 Summon (1x)", "Summon100",
         function() return State.Check100 end,
-        function(v) State.Check100 = v; refreshUI() end
+        function(v)
+            State.Check100 = v
+            if not State.Check900 and not State.Check100 then
+                State.StatusText = "Idle"
+            end
+            refreshUI()
+        end
     )
 
     local ruleLbl = Instance.new("TextLabel")
@@ -2817,20 +3013,38 @@ local function buildLiftsTab(tabLifts)
             empty.Font = Enum.Font.Code
             empty.TextSize = 11
             empty.TextColor3 = Theme.SubText
-            empty.Text = "No lifts found in workspace.Lifts"
+            local savedMap = tostring(SharedConfig.SelectedLiftMap or "")
+            empty.Text = (savedMap ~= "")
+                and ("No lifts replicated yet (Saved: " .. savedMap .. ")")
+                or "No lifts found in workspace.Lifts"
             empty.Parent = liftContainer
             State.LiftListDirty = false
             if UI.UpdateAllCanvases then UI.UpdateAllCanvases() end
             return
         end
 
-        if SharedConfig.SelectedLiftMap == "" or not table.find(maps, SharedConfig.SelectedLiftMap) then
+        if type(SharedConfig.SelectedLiftMap) ~= "string" or SharedConfig.SelectedLiftMap == "" then
             SharedConfig.SelectedLiftMap = maps[1]
-            F.SaveSharedConfig()
         end
 
+        local waitingForSaved = (SharedConfig.SelectedLiftMap ~= "" and not table.find(maps, SharedConfig.SelectedLiftMap))
         local rowH, gap = 30, 5
-        liftContainer.Size = UDim2.new(1, 0, 0, #maps * rowH + math.max(0, #maps - 1) * gap)
+        local noteH = waitingForSaved and 20 or 0
+        liftContainer.Size = UDim2.new(1, 0, 0, noteH + (waitingForSaved and gap or 0) + #maps * rowH + math.max(0, #maps - 1) * gap)
+
+        if waitingForSaved then
+            local waitLbl = Instance.new("TextLabel")
+            waitLbl.LayoutOrder = 0
+            waitLbl.Size = UDim2.new(1, 0, 0, noteH)
+            waitLbl.BackgroundTransparency = 1
+            waitLbl.Font = Enum.Font.Code
+            waitLbl.TextSize = 11
+            waitLbl.TextXAlignment = Enum.TextXAlignment.Left
+            waitLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            waitLbl.TextColor3 = Theme.Amber
+            waitLbl.Text = "Waiting for lift: " .. tostring(SharedConfig.SelectedLiftMap)
+            waitLbl.Parent = liftContainer
+        end
 
         for idx, mName in ipairs(maps) do
             local isSel = (mName == SharedConfig.SelectedLiftMap)
@@ -3685,7 +3899,8 @@ local function buildMatchTab(tabMatch)
     end))
 
     UIH.AddConfigToggle(cardVote, 6, "Sync No-Skip (Multi-Acc)", "SyncNoSkipMultiAcc")
-    UIH.AddConfigToggle(cardVote, 7, "Auto-Skip Intermission", "AutoSkipIntermission")
+    UIH.AddConfigToggle(cardVote, 7, "Sync All Config (Multi-Acc)", "SyncConfigMultiAcc")
+    UIH.AddConfigToggle(cardVote, 8, "Auto-Skip Intermission", "AutoSkipIntermission")
 
     local cardEnd = UIH.MakeCard(tabMatch, 2, "End-of-Match & Safety")
     UIH.AddCycle(cardEnd, 1, "End Action", "AutoEndAction", END_ACTIONS)
