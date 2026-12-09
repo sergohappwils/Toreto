@@ -573,6 +573,7 @@ local ROOT_FOLDER = "LegacyTTD_Macro"
 local MACRO_FOLDER = ROOT_FOLDER .. "/Macros"
 local CONFIG_FOLDER = ROOT_FOLDER .. "/Configs"
 local LEGACY_CONFIG_FILE = ROOT_FOLDER .. "/config.json"
+local SHARED_MULTI_FILE = ROOT_FOLDER .. "/shared_config.json"
 local SHARED_SKIP_FILE = ROOT_FOLDER .. "/shared_skip_waves.txt"
 
 local function getPlayerConfigKey()
@@ -588,7 +589,9 @@ local function getPlayerConfigKey()
     return "Default"
 end
 
-local CONFIG_FILE = CONFIG_FOLDER .. "/" .. getPlayerConfigKey() .. ".json"
+local function getPerAccountConfigFile()
+    return CONFIG_FOLDER .. "/" .. getPlayerConfigKey() .. ".json"
+end
 
 local DefaultConfig = {
     SelectedMacro = "Default",
@@ -603,6 +606,7 @@ local DefaultConfig = {
     AutoSkipWaves = true,
     NoSkipWaves = "",
     SyncNoSkipMultiAcc = false,
+    SyncConfigMultiAcc = false,
     AutoSkipIntermission = true,
     AutoEndAction = "PlayAgain",
     AutoEndDelay = 1.5,
@@ -693,58 +697,184 @@ function F.EnsureFolders()
 end
 F.EnsureFolders()
 
-function F.SaveConfig()
-    pcall(function()
-        if writefile then
-            F.EnsureFolders()
-            local out = {}
-            if isfile and readfile and isfile(CONFIG_FILE) then
-                local ok, existing = pcall(S.HttpService.JSONDecode, S.HttpService, readfile(CONFIG_FILE))
-                if ok and type(existing) == "table" then
-                    for k, v in pairs(existing) do
-                        out[k] = v
-                    end
+local function readJsonTableOnce(path)
+    if not (isfile and readfile and isfile(path)) then
+        return false, nil, false
+    end
+    local okRead, raw = pcall(readfile, path)
+    if not okRead or type(raw) ~= "string" then
+        return false, nil, true
+    end
+    if raw:match("%S") == nil then
+        return false, nil, false
+    end
+    local okDec, decoded = pcall(S.HttpService.JSONDecode, S.HttpService, raw)
+    if okDec and type(decoded) == "table" then
+        return true, decoded, true
+    end
+    return false, nil, true
+end
+
+local function readJsonWithRetry(path)
+    if type(path) ~= "string" or path == "" then
+        return nil, false
+    end
+    local sawNonEmpty = false
+    for attempt = 1, 3 do
+        local ok, tbl, nonEmpty = readJsonTableOnce(path)
+        if nonEmpty then sawNonEmpty = true end
+        if ok and type(tbl) == "table" then
+            return tbl, true
+        end
+        if attempt < 3 then task.wait(0.05) end
+    end
+    local bakPath = path .. ".bak"
+    for attempt = 1, 3 do
+        local ok, tbl, nonEmpty = readJsonTableOnce(bakPath)
+        if nonEmpty then sawNonEmpty = true end
+        if ok and type(tbl) == "table" then
+            return tbl, true
+        end
+        if attempt < 3 then task.wait(0.05) end
+    end
+    return nil, sawNonEmpty
+end
+
+local function atomicWriteText(path, content, verifyJsonTable)
+    if not (writefile and type(path) == "string" and path ~= "" and type(content) == "string") then
+        return false
+    end
+    local tmp = path .. "." .. tostring(math.random(100000, 999999)) .. ".tmp"
+    local okTmp = pcall(writefile, tmp, content)
+    if not okTmp then
+        return false
+    end
+    if isfile and readfile then
+        local okRead, verifyRaw = pcall(readfile, tmp)
+        if not okRead or type(verifyRaw) ~= "string" or verifyRaw ~= content then
+            if delfile then pcall(delfile, tmp) end
+            return false
+        end
+        if verifyJsonTable then
+            local okDec, dec = pcall(S.HttpService.JSONDecode, S.HttpService, verifyRaw)
+            if not (okDec and type(dec) == "table") then
+                if delfile then pcall(delfile, tmp) end
+                return false
+            end
+        end
+        if isfile(path) then
+            local okPrev, prevRaw = pcall(readfile, path)
+            if okPrev and type(prevRaw) == "string" and prevRaw:match("%S") ~= nil then
+                local canBak = true
+                if verifyJsonTable then
+                    local okPrevDec, prevDec = pcall(S.HttpService.JSONDecode, S.HttpService, prevRaw)
+                    canBak = okPrevDec and type(prevDec) == "table"
+                end
+                if canBak then
+                    pcall(writefile, path .. ".bak", prevRaw)
                 end
             end
-            for k, v in pairs(Config) do
-                out[k] = v
-            end
-            if State.LocalPlayer then
-                out._PlayerName = State.LocalPlayer.Name
-                out._UserId = State.LocalPlayer.UserId
-            end
-            writefile(CONFIG_FILE, S.HttpService:JSONEncode(out))
-            if Config.SyncNoSkipMultiAcc then
-                writefile(SHARED_SKIP_FILE, tostring(Config.NoSkipWaves or ""))
-            end
+        end
+    end
+    local okWrite = pcall(writefile, path, content)
+    if delfile then pcall(delfile, tmp) end
+    return okWrite
+end
+
+local function saveConfigToFile(targetFile, overlayKeys)
+    local existing, sawNonEmpty = readJsonWithRetry(targetFile)
+    if existing == nil and sawNonEmpty then
+        return false
+    end
+    local out = {}
+    if type(existing) == "table" then
+        for k, v in pairs(existing) do
+            out[k] = v
+        end
+    end
+    for k, v in pairs(overlayKeys) do
+        out[k] = v
+    end
+    if State.LocalPlayer then
+        out._PlayerName = State.LocalPlayer.Name
+        out._UserId = State.LocalPlayer.UserId
+    end
+    local okEnc, encoded = pcall(S.HttpService.JSONEncode, S.HttpService, out)
+    if not (okEnc and type(encoded) == "string") then
+        return false
+    end
+    return atomicWriteText(targetFile, encoded, true)
+end
+
+function F.SaveConfig()
+    pcall(function()
+        if not writefile then return end
+        F.EnsureFolders()
+        local retroOverlay = {}
+        for k in pairs(DefaultConfig) do
+            retroOverlay[k] = Config[k]
+        end
+        local perAccFile = getPerAccountConfigFile()
+        if Config.SyncConfigMultiAcc == true then
+            saveConfigToFile(SHARED_MULTI_FILE, retroOverlay)
+            saveConfigToFile(perAccFile, { SyncConfigMultiAcc = true })
+        else
+            saveConfigToFile(perAccFile, retroOverlay)
+        end
+        saveConfigToFile(LEGACY_CONFIG_FILE, retroOverlay)
+        if Config.SyncNoSkipMultiAcc then
+            local trimmedSkip = tostring(Config.NoSkipWaves or ""):match("^%s*(.-)%s*$") or ""
+            atomicWriteText(SHARED_SKIP_FILE, trimmedSkip, false)
         end
     end)
 end
 
 function F.LoadConfig()
     pcall(function()
-        local sourceFile = nil
-        if isfile and readfile then
-            if isfile(CONFIG_FILE) then
-                sourceFile = CONFIG_FILE
-            elseif isfile(LEGACY_CONFIG_FILE) then
-                sourceFile = LEGACY_CONFIG_FILE
-            end
+        local perAccTbl = readJsonWithRetry(getPerAccountConfigFile())
+        local sharedTbl = readJsonWithRetry(SHARED_MULTI_FILE)
+        local legacyTbl = readJsonWithRetry(LEGACY_CONFIG_FILE)
+
+        local useShared = false
+        if type(perAccTbl) == "table" then
+            useShared = (perAccTbl.SyncConfigMultiAcc == true)
+                or (perAccTbl.SyncConfigMultiAcc ~= false and type(sharedTbl) == "table" and sharedTbl.SyncConfigMultiAcc == true)
+        elseif type(legacyTbl) == "table" then
+            useShared = (legacyTbl.SyncConfigMultiAcc == true)
+                or (legacyTbl.SyncConfigMultiAcc ~= false and type(sharedTbl) == "table" and sharedTbl.SyncConfigMultiAcc == true)
+        elseif type(sharedTbl) == "table" and sharedTbl.SyncConfigMultiAcc == true then
+            useShared = true
         end
-        if sourceFile then
-            local ok, decoded = pcall(S.HttpService.JSONDecode, S.HttpService, readfile(sourceFile))
-            if ok and type(decoded) == "table" then
-                for k, def in pairs(DefaultConfig) do
-                    if decoded[k] ~= nil and typeof(decoded[k]) == typeof(def) then
-                        Config[k] = decoded[k]
-                    end
+
+        local decoded
+        if useShared and type(sharedTbl) == "table" then
+            decoded = sharedTbl
+        else
+            decoded = perAccTbl or legacyTbl or sharedTbl
+        end
+
+        if type(decoded) == "table" then
+            for k, def in pairs(DefaultConfig) do
+                if decoded[k] ~= nil and typeof(decoded[k]) == typeof(def) then
+                    Config[k] = decoded[k]
                 end
             end
         end
+        if useShared and type(sharedTbl) == "table" then
+            Config.SyncConfigMultiAcc = true
+        end
+
         if Config.SyncNoSkipMultiAcc and isfile and readfile and isfile(SHARED_SKIP_FILE) then
-            local sharedFilter = readfile(SHARED_SKIP_FILE)
-            if type(sharedFilter) == "string" then
-                Config.NoSkipWaves = sharedFilter:match("^%s*(.-)%s*$") or ""
+            for attempt = 1, 3 do
+                local okRead, sharedFilter = pcall(readfile, SHARED_SKIP_FILE)
+                if okRead and type(sharedFilter) == "string" then
+                    local trimmed = sharedFilter:match("^%s*(.-)%s*$") or ""
+                    if trimmed ~= "" or attempt == 3 then
+                        Config.NoSkipWaves = trimmed
+                        break
+                    end
+                end
+                if attempt < 3 then task.wait(0.05) end
             end
         end
     end)
@@ -805,7 +935,7 @@ function F.SaveMacro(name)
     return ok
 end
 
-function F.LoadMacro(name)
+function F.LoadMacro(name, skipSave)
     local clean = F.SanitizeName(name or Config.SelectedMacro)
     local path = MACRO_FOLDER .. "/" .. clean .. ".json"
     if not (isfile and readfile and isfile(path)) then
@@ -826,7 +956,9 @@ function F.LoadMacro(name)
     Config.SelectedMacro = clean
     UI.HighlightedMacro = clean
     if UI.MacroNameBox then UI.MacroNameBox.Text = clean end
-    F.SaveConfig()
+    if not skipSave then
+        F.SaveConfig()
+    end
     State.StepsDirty = true
     State.FileListDirty = true
     F.SetStatus("Loaded " .. clean .. " (" .. #MacroState.Steps .. " steps)")
@@ -1985,13 +2117,23 @@ function F.StartAutomationLoops()
                 State.Timers.SkipSync = now
                 pcall(function()
                     if isfile(SHARED_SKIP_FILE) then
-                        local diskVal = (readfile(SHARED_SKIP_FILE) or ""):match("^%s*(.-)%s*$") or ""
-                        if diskVal ~= Config.NoSkipWaves and (not UI.NoSkipBox or not UI.NoSkipBox:IsFocused()) then
-                            Config.NoSkipWaves = diskVal
-                            if UI.NoSkipBox then
-                                UI.SuppressNoSkipSignal = true
-                                UI.NoSkipBox.Text = diskVal
-                                UI.SuppressNoSkipSignal = false
+                        local okRead, rawSkip = pcall(readfile, SHARED_SKIP_FILE)
+                        if okRead and type(rawSkip) == "string" then
+                            local diskVal = rawSkip:match("^%s*(.-)%s*$") or ""
+                            if diskVal == "" and Config.NoSkipWaves ~= "" then
+                                task.wait(0.03)
+                                local okRetry, retryRaw = pcall(readfile, SHARED_SKIP_FILE)
+                                if okRetry and type(retryRaw) == "string" then
+                                    diskVal = retryRaw:match("^%s*(.-)%s*$") or ""
+                                end
+                            end
+                            if diskVal ~= Config.NoSkipWaves and (not UI.NoSkipBox or not UI.NoSkipBox:IsFocused()) then
+                                Config.NoSkipWaves = diskVal
+                                if UI.NoSkipBox then
+                                    UI.SuppressNoSkipSignal = true
+                                    UI.NoSkipBox.Text = diskVal
+                                    UI.SuppressNoSkipSignal = false
+                                end
                             end
                         end
                     end
@@ -2775,6 +2917,7 @@ function F.BuildUI()
     addCycle(cardEnd, 1, "End Action", "AutoEndAction", END_ACTIONS)
     addStepper(cardEnd, 2, "End Action Delay", "AutoEndDelay", 0.5, 0.0, 10.0, "%.1fs")
     addToggle(cardEnd, 3, "Anti-AFK", "AntiAFK")
+    addToggle(cardEnd, 4, "Sync Config (Multi-Acc)", "SyncConfigMultiAcc")
 
     -- TAB 3: QUICK ACTIONS & SAVED FILES
     local tabActions = createTab("Actions", 3)
@@ -2972,7 +3115,7 @@ F.InitNetwork()
 if ENV.__TORETO_HUB_SEQ ~= myHubSeq or not Controller.Running then return end
 F.SyncEquippedTroops()
 if Config.SelectedMacro and Config.SelectedMacro ~= "" then
-    F.LoadMacro(Config.SelectedMacro)
+    F.LoadMacro(Config.SelectedMacro, true)
 end
 State.FileListDirty = true
 State.StepsDirty = true
