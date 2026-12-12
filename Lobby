@@ -662,6 +662,11 @@ local Sales = {
     Status = "Choose rarities to preview a sale.", BatchSize = 25,
 }
 local Offers = {
+    -- Only active offer edits use this cadence. No catch-up bursts on slow frames.
+    StepSeconds = 0.06,
+    MaxPending = 3,
+    PauseAfter = 0.75,
+    Timeout = 6,
     Categories = {
         {Key = "Troops", Label = "All units"},
         {Key = "Crates", Label = "All cases"},
@@ -1426,10 +1431,11 @@ local function invokeBridgeFunc(funcName, timeoutSec, ...)
     return false
 end
 
-function Sales.Equipment()
+function Sales.Equipment(buffer)
     local data = State.PlayerData
     if not data or type(data.EquippedTroopIds) ~= "table" then return nil end
-    local equipped = {}
+    local equipped = buffer or {}
+    if buffer then table.clear(buffer) end
     for _, uid in pairs(data.EquippedTroopIds) do
         if type(uid) == "string" then
             equipped[uid] = true
@@ -2701,7 +2707,10 @@ function Offers.Start(single)
     end
     Sales.Stop("Stopped for trade.")
     Offers.Armed = nil
-    local job = {Folder = folder, Partner = partner, Queue = {}, Index = 1, Confirmed = 0, Missed = 0}
+    local job = {
+        Folder = folder, Partner = partner, Queue = {}, Index = 1,
+        Confirmed = 0, Missed = 0, Pending = {}, Equipped = {}, NextStep = 0,
+    }
     if not single and selected.Gems and amount > 0 and gems.Value ~= amount then
         job.Queue[1] = {Gems = math.floor(amount)}
     end
@@ -2726,6 +2735,30 @@ function Offers.Start(single)
     State.TradeStatusText = "Preparing offer for @" .. partner.Name
 end
 
+function Offers.Present(item, items, gems)
+    if item.Gems then return gems and gems.Value == item.Gems end
+    return items:FindFirstChild(item.UID) ~= nil
+end
+
+function Offers.Send(item, job, gems)
+    local data = State.PlayerData
+    if item.Gems then
+        local balance = data and data.Currencies and tonumber(data.Currencies.Gems)
+        if not gems or not balance or balance < item.Gems then return false end
+        return fireBridgeEvent("SetGemsInTrade", item.Gems)
+    end
+    local map = data and data.Inventory and data.Inventory[item.Category]
+    local copy = map and map[item.Id] and map[item.Id][item.UID]
+    local units = item.Category == "Troops"
+    local meta = (units and State.TroopsMeta or State.CratesMeta)[item.Id]
+    if type(copy) ~= "table" or copy.ReallyLocked or not meta or meta.Tradable == false then return false end
+    if units then
+        local equipped = Sales.Equipment(job.Equipped)
+        if not equipped or equipped[item.UID] then return false end
+    end
+    return fireBridgeEvent("AddItemToTrade", item.Category, item.UID)
+end
+
 function Offers.Tick(now)
     if State.Unloaded then return end
     if Offers.Armed then
@@ -2746,49 +2779,49 @@ function Offers.Tick(now)
         Offers.Cancel("Offer stopped. Check the current trade.")
         return
     end
+    if now < job.NextStep then return end
+    job.NextStep = now + Offers.StepSeconds
+
+    -- The game may replicate items in a different order. Count each confirmation once.
+    local waiting = false
+    for i = #job.Pending, 1, -1 do
+        local sent = job.Pending[i]
+        if Offers.Present(sent, items, gems) then
+            table.remove(job.Pending, i)
+            job.Confirmed = job.Confirmed + 1
+        elseif now - sent.SentAt >= Offers.Timeout then
+            Offers.Cancel("No update from the game. Check the offer and trade limits.")
+            return
+        elseif now - sent.SentAt >= Offers.PauseAfter then
+            waiting = true
+        end
+    end
+    if waiting or #job.Pending >= Offers.MaxPending then
+        State.TradeStatusText = string.format("@%s  /  %d confirmed. Waiting for the game.",
+            partner.Name, job.Confirmed)
+        return
+    end
+
+    -- Recheck each copy against current inventory just before adding it.
     local item = job.Queue[job.Index]
-    if not item then
+    if item then
+        job.Index = job.Index + 1
+        if Offers.Present(item, items, gems) then
+            job.Confirmed = job.Confirmed + 1
+        elseif Offers.Send(item, job, gems) then
+            item.SentAt = now
+            job.Pending[#job.Pending + 1] = item
+        else
+            job.Missed = job.Missed + 1
+        end
+    end
+    if job.Index > #job.Queue and #job.Pending == 0 then
         Offers.Cancel(string.format("@%s  /  %d confirmed, %d skipped. Review before Ready.",
             partner.Name, job.Confirmed, job.Missed))
-        return
-    end
-    local present = (item.Gems and gems and gems.Value == item.Gems)
-        or (item.UID and items:FindFirstChild(item.UID))
-    if present then
-        job.Confirmed = job.Confirmed + 1
-    elseif job.SentAt then
-        if now - job.SentAt < 6 then return end
-        Offers.Cancel("No update from the game. Check the offer and trade limits.")
-        return
     else
-        local data = State.PlayerData
-        local sent = false
-        if item.Gems then
-            local balance = data and data.Currencies and tonumber(data.Currencies.Gems)
-            if gems and balance and balance >= item.Gems then
-                sent = fireBridgeEvent("SetGemsInTrade", item.Gems)
-            end
-        else
-            local map = data and data.Inventory and data.Inventory[item.Category]
-            local copy = map and map[item.Id] and map[item.Id][item.UID]
-            local units = item.Category == "Troops"
-            local equipped = Sales.Equipment()
-            local meta = (units and State.TroopsMeta or State.CratesMeta)[item.Id]
-            if type(copy) == "table" and not copy.ReallyLocked and meta and meta.Tradable ~= false
-                and (not units or (equipped and not equipped[item.UID])) then
-                sent = fireBridgeEvent("AddItemToTrade", item.Category, item.UID)
-            end
-        end
-        if sent then
-            job.SentAt = now
-            State.TradeStatusText = string.format("@%s  /  Adding %d of %d. Wait before Ready.",
-                partner.Name, job.Index, #job.Queue)
-            return
-        end
-        job.Missed = job.Missed + 1
+        State.TradeStatusText = string.format("@%s  /  %d of %d confirmed. Wait before Ready.",
+            partner.Name, job.Confirmed, #job.Queue)
     end
-    job.Index = job.Index + 1
-    job.SentAt = nil
 end
 
 -- 6. SHARED UI COMPONENTS
@@ -5228,6 +5261,12 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     if LoopTimers.TradeElapsed >= 0.20 then
         LoopTimers.TradeElapsed = 0
         processTradeTick()
+        if Offers.Armed then Offers.Tick(os.clock()) end
+    end
+    local activeOffer = Offers.Job
+    if activeOffer and os.clock() >= activeOffer.NextStep then
         Offers.Tick(os.clock())
     end
 end))
+
+
