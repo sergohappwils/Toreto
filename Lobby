@@ -1,3 +1,4 @@
+
 if not game:IsLoaded() then
     game.Loaded:Wait()
 end
@@ -566,7 +567,20 @@ local BOOST_DISPLAY = {
     ["2xCoinsBoost"] = "2x Coins Boost",
 }
 local BOOST_BUY_MODES = { "10x > 1x", "1x Only", "10x Only" }
-local BUY_ROTATE_TARGETS = { "Crate", "2xLuckBoost", "2xCoinsBoost" }
+local BUY_ROTATE_TARGETS = { "Crate", "2xLuckBoost", "2xCoinsBoost", "Gems" }
+-- Package IDs are the shop's one-based indexes. Mode 0 selects the largest affordable pack.
+local GemShop = {
+    Packs = {
+        { Cost = 400, Label = "200 Gems / 400 Presents" },
+        { Cost = 2000, Label = "1,000 Gems / 2,000 Presents" },
+        { Cost = 8000, Label = "4,000 Gems / 8,000 Presents" },
+        { Cost = 20000, Label = "10,000 Gems / 20,000 Presents" },
+    },
+    Mode = nil,
+    ExpectedBalance = nil,
+    SentAt = 0,
+    Status = "Off",
+}
 local LOCKED_EVENT_QUESTS = { BeatWaves = true, OpenCrates = true }
 
 local Config = {
@@ -649,6 +663,7 @@ local Theme = {
 local State = {
     Unloaded = false,
     Minimized = false,
+    SellOnSummon = false,
     Check900 = false,
     Check100 = false,
     AntiAFK = true,
@@ -979,6 +994,8 @@ local function mergeAndWriteLobbyConfig(path, flagOnly)
             end
         end
     end
+    -- Discard legacy run switches even when merging an older per-account file.
+    out.Summon100, out.Summon900 = nil, nil
     local lp = LocalPlayer or Players.LocalPlayer
     if lp then
         out._PlayerName = lp.Name
@@ -988,8 +1005,6 @@ local function mergeAndWriteLobbyConfig(path, flagOnly)
 end
 
 function F.SaveSharedConfig()
-    SharedConfig.Summon900 = State.Check900 == true
-    SharedConfig.Summon100 = State.Check100 == true
     SharedConfig.AntiAFK = State.AntiAFK == true
     for key, val in pairs(State.AutoSell) do
         SharedConfig["AutoSell" .. key] = val == true
@@ -1067,8 +1082,11 @@ function F.LoadSharedConfig()
         end
     end)
 
-    State.Check900 = SharedConfig.Summon900 == true
-    State.Check100 = SharedConfig.Summon100 == true
+    SharedConfig.Summon100, SharedConfig.Summon900 = false, false
+    State.SellOnSummon = false
+    GemShop.Mode, GemShop.Status = nil, "Off"
+    State.Check900 = false
+    State.Check100 = false
     State.AntiAFK = SharedConfig.AntiAFK ~= false
     for _, key in ipairs(RARITY_KEYS) do
         State.AutoSell[key] = SharedConfig["AutoSell" .. key] == true
@@ -1648,6 +1666,9 @@ end
 local function readPresents()
     local curTbl = State.PlayerData and State.PlayerData.Currencies
     if type(curTbl) == "table" then
+        if curTbl.Present_Christmas2023 ~= nil then
+            return tonumber(curTbl.Present_Christmas2023) or 0
+        end
         if State.PresentCurrencyId and curTbl[State.PresentCurrencyId] ~= nil then
             return tonumber(curTbl[State.PresentCurrencyId]) or 0
         end
@@ -2755,7 +2776,8 @@ local function refreshUI()
         UI.SummonStatusLabel.Text = "Status: " .. State.StatusText
     end
     if UI.SyncLabel then
-        UI.SyncLabel.Text = State.SyncText
+        UI.SyncLabel.Text = string.format("Auto Sell %s  |  %d rarities selected",
+            State.SellOnSummon and "ON" or "OFF", countActiveAutoSell())
     end
     if UI.LiftStatusLabel then
         UI.LiftStatusLabel.Text = "Lift: " .. State.LiftStatusText
@@ -2778,6 +2800,9 @@ local function refreshUI()
                 and string.format("Crate: %s | 10x:%d  3x:%d  1x:%d", offer.DisplayName, offer.Cost10, offer.Cost3, offer.Cost1)
                 or "No active event crate remote found"
         end
+    end
+    if UI.GemStatus then
+        UI.GemStatus.Text = GemShop.Status
     end
     if UI.BuyStatusLabel then
         UI.BuyStatusLabel.Text = "Status: " .. State.BuyStatusText
@@ -2942,8 +2967,12 @@ local function buildSummonTab(tabSummon)
     end
     State.ActiveSellKeys = allSellKeys
 
+    UIH.AddCustomToggle(cardSell, 2, "Enable Auto Sell on Summon", "SellOnSummon",
+        function() return State.SellOnSummon end,
+        function(v) State.SellOnSummon = v; refreshUI() end
+    )
     for idx, rarityKey in ipairs(allSellKeys) do
-        UIH.AddCustomToggle(cardSell, idx + 1, "Sell " .. rarityKey, "AutoSell_" .. rarityKey,
+        UIH.AddCustomToggle(cardSell, idx + 2, "Sell " .. rarityKey, "AutoSell_" .. rarityKey,
             function() return State.AutoSell[rarityKey] end,
             function(v) State.AutoSell[rarityKey] = v; refreshUI() end
         )
@@ -3288,8 +3317,83 @@ function F.TryClaimNext(forceManual, onlyEnabled)
     return "err"
 end
 
+function GemShop.Choose(mode, balance)
+    if mode == nil then return nil end
+    if mode ~= 0 then
+        if balance >= GemShop.Packs[mode].Cost then return mode end
+        return nil
+    end
+    for id = #GemShop.Packs, 1, -1 do
+        if balance >= GemShop.Packs[id].Cost then return id end
+    end
+    return nil
+end
+
+function GemShop.SetMode(mode)
+    GemShop.Mode = mode
+    GemShop.Status = mode == nil and "Off" or "Checking Presents..."
+    for id = 0, #GemShop.Packs do
+        local refresh = UI.ToggleRefreshers["GemMode" .. id]
+        if refresh then refresh() end
+    end
+    if UI.GemStatus then UI.GemStatus.Text = GemShop.Status end
+end
+
+function GemShop.TryBuy(now)
+    if GemShop.Mode == nil or State.Unloaded then return false end
+    local balance = readPresents()
+    -- Keep a pending debit across a mode change so a stale balance cannot trigger a second order.
+    if GemShop.ExpectedBalance ~= nil then
+        if balance > GemShop.ExpectedBalance and now - GemShop.SentAt < 10 then
+            GemShop.Status = "Waiting for balance update..."
+            return false
+        end
+        GemShop.ExpectedBalance = nil
+    end
+    local id = GemShop.Choose(GemShop.Mode, balance)
+    if not id then
+        local minCost = GemShop.Packs[math.max(1, GemShop.Mode)].Cost
+        GemShop.Status = string.format("Waiting for %d Presents (have %d)", minCost, balance)
+        return false
+    end
+    if not State.WireReady or not fireBridgeEvent("ChristmasEvent_ExchangePresentsForGemPackage", id) then
+        GemShop.Status = "Waiting for the winter shop..."
+        return false
+    end
+    State.LastBuySentAt = now
+    GemShop.SentAt = now
+    GemShop.ExpectedBalance = balance - GemShop.Packs[id].Cost
+    GemShop.Status = "Requested " .. GemShop.Packs[id].Label
+    return true
+end
+
+function GemShop.Build(tabBuy)
+    local card = UIH.MakeCard(tabBuy, 1, "Auto Buy Gems with Presents")
+    for id = 0, #GemShop.Packs do
+        local mode = id
+        local label = mode == 0 and "Priority (largest affordable pack)" or GemShop.Packs[mode].Label
+        UIH.AddCustomToggle(card, mode + 1, label, "GemMode" .. mode,
+            function() return GemShop.Mode == mode end,
+            function(enabled) GemShop.SetMode(enabled and mode or nil) end
+        )
+    end
+    local status = Instance.new("TextLabel")
+    status.LayoutOrder = #GemShop.Packs + 2
+    status.BackgroundTransparency = 1
+    status.Size = UDim2.new(1, 0, 0, 30)
+    status.TextWrapped = true
+    status.Font = Enum.Font.Gotham
+    status.TextSize = 12
+    status.TextColor3 = Theme.SubText
+    status.TextXAlignment = Enum.TextXAlignment.Left
+    status.Text = GemShop.Status
+    status.Parent = card
+    UI.GemStatus = status
+end
+
 local function buildBuyTab(tabBuy)
-    local cardCrates = UIH.MakeCard(tabBuy, 1, "Event Shop: Crates (Presents)")
+    GemShop.Build(tabBuy)
+    local cardCrates = UIH.MakeCard(tabBuy, 2, "Event Shop: Crates (Presents)")
     local pRow = UIH.MakeRow(cardCrates, 1, 36)
     local pLbl = Instance.new("TextLabel")
     pLbl.Size = UDim2.new(1, 0, 0, 18)
@@ -3362,7 +3466,7 @@ local function buildBuyTab(tabBuy)
         end },
     })
 
-    local cardBoosts = UIH.MakeCard(tabBuy, 2, "Event Shop: Luck & 2x Coins Boosts (Presents)")
+    local cardBoosts = UIH.MakeCard(tabBuy, 3, "Event Shop: Luck & 2x Coins Boosts (Presents)")
     local invLbl = Instance.new("TextLabel")
     invLbl.LayoutOrder = 1
     invLbl.Size = UDim2.new(1, 0, 0, 16)
@@ -4318,7 +4422,7 @@ local function processSummonTick()
 
     local autoSellPayload = {}
     for _, key in ipairs(State.ActiveSellKeys) do
-        autoSellPayload[key] = State.AutoSell[key] == true
+        autoSellPayload[key] = State.SellOnSummon and State.AutoSell[key] == true
     end
     State.LastSummonSentAt = now
     if fireBridgeEvent(eventName, autoSellPayload) then
@@ -4520,7 +4624,7 @@ local function processBuyTick()
         State.BoostBuyStatusText = "Idle"
     end
 
-    if not (SharedConfig.AutoBuyEventCrates or SharedConfig.AutoBuyLuckBoost or SharedConfig.AutoBuyCoinsBoost) then
+    if GemShop.Mode == nil and not (SharedConfig.AutoBuyEventCrates or SharedConfig.AutoBuyLuckBoost or SharedConfig.AutoBuyCoinsBoost) then
         return
     end
 
@@ -4530,7 +4634,10 @@ local function processBuyTick()
     for offset = 1, #BUY_ROTATE_TARGETS do
         local idx = ((State.BuyRotateIdx + offset - 1) % #BUY_ROTATE_TARGETS) + 1
         local target = BUY_ROTATE_TARGETS[idx]
-        if target == "Crate" and SharedConfig.AutoBuyEventCrates then
+        if target == "Gems" and GemShop.TryBuy(now) then
+            State.BuyRotateIdx = idx
+            break
+        elseif target == "Crate" and SharedConfig.AutoBuyEventCrates then
             if F.TryBuyCrateOnce(false) == "bought" then
                 State.BuyRotateIdx = idx
                 break
