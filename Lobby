@@ -1,4 +1,16 @@
 
+-- LEGACY  /  Lobby
+-- Editor map (search the exact headings below):
+--   Theme + UIH.MakeCard, UIH.AddButtonRow, UIH.AddCustomToggle: shared appearance.
+--   PAGE REGISTRY: order, title and builder of every tab. Add a builder above buildUI.
+--   INVENTORY LOGIC / INVENTORY VIEW: sale eligibility, price data, preview and buttons.
+--   OFFER LOGIC / TRADE VIEW: category selection, one-trade arm and manual offer review.
+--   GemShop.Packs / GemShop.Build: event packages and labels.
+-- A button row uses {Text, Color, Callback, Key}. Keep callbacks short. Connect with trackConn.
+-- Keep run switches out of saved settings. Never infer equipment from a unit name or rarity.
+-- Use Sales.Equipment() for copy IDs. An unavailable equipment list must block unit actions.
+-- The offer worker only edits the local offer. Acceptance belongs to the game UI.
+
 if not game:IsLoaded() then
     game.Loaded:Wait()
 end
@@ -527,7 +539,7 @@ local DIFFICULTIES = { "Easy", "Medium", "Hard", "Nightmare", "Endless", "Hallow
 local TIMING_MODES = { "From Macro", "Full", "Only Sell", "Cash Only" }
 local END_ACTIONS  = { "PlayAgain", "Lobby", "None" }
 
-local BASE_W, BASE_H = 560, 370
+local BASE_W, BASE_H = 660, 496
 local MIN_W, MIN_H   = 260, 40
 
 local ROOT_FOLDER        = "LegacyTTD_Macro"
@@ -640,24 +652,39 @@ local DefaultSharedConfig = {
     SelectedTradeCrate = "SantaCrate",
     SelectedTradeCategory = "Crates",
     TradeFilterMode = "All",
-    TradeSkipEquipped = true,
     TradeAutoAddAmount = 10,
-    TradeAutoAddEnabled = false,
 }
 
+-- INVENTORY LOGIC | This list controls the order. Only positive live sell prices are eligible.
+local Sales = {
+    Order = {"Basic", "Uncommon", "Rare", "Epic", "Legendary", "Exclusive"},
+    Selected = {}, Running = false, Pending = nil, LastScan = -10,
+    Status = "Choose rarities to preview a sale.", BatchSize = 25,
+}
+local Offers = {
+    Categories = {
+        {Key = "Troops", Label = "All units"},
+        {Key = "Crates", Label = "All cases"},
+        {Key = "Gems", Label = "All gems"},
+    },
+    Selected = {}, Armed = nil, Job = nil,
+}
+
+for _, key in ipairs(Sales.Order) do DefaultSharedConfig["InventorySell_" .. key] = false end
 local SharedConfig = table.clone(DefaultSharedConfig)
 
 local Theme = {
-    Bg = Color3.fromRGB(14, 16, 23),
-    Sidebar = Color3.fromRGB(20, 23, 33),
-    Card = Color3.fromRGB(27, 31, 44),
-    Stroke = Color3.fromRGB(48, 56, 80),
-    Accent = Color3.fromRGB(64, 156, 255),
-    Green = Color3.fromRGB(52, 211, 153),
-    Amber = Color3.fromRGB(251, 191, 36),
-    Red = Color3.fromRGB(244, 63, 94),
-    Text = Color3.fromRGB(241, 245, 249),
-    SubText = Color3.fromRGB(148, 163, 184),
+    Bg = Color3.fromRGB(17, 20, 24),
+    Sidebar = Color3.fromRGB(25, 29, 35),
+    Card = Color3.fromRGB(34, 39, 46),
+    Stroke = Color3.fromRGB(57, 65, 75),
+    Accent = Color3.fromRGB(139, 209, 217),
+    Action = Color3.fromRGB(25, 100, 113),
+    Green = Color3.fromRGB(122, 223, 181),
+    Amber = Color3.fromRGB(245, 200, 130),
+    Red = Color3.fromRGB(157, 54, 66),
+    Text = Color3.fromRGB(243, 245, 247),
+    SubText = Color3.fromRGB(181, 190, 202),
 }
 
 local State = {
@@ -727,6 +754,7 @@ local State = {
     MacroList = {},
     CrateDatas = {},
     CratesMeta = {},
+    SellPrices = {},
     TroopDatas = {},
     TroopsMeta = {},
     CurrenciesMeta = {},
@@ -764,8 +792,6 @@ local State = {
     ActiveTradeFolder = nil,
     ActiveTradeSide = nil,
     ActiveTradePartner = "",
-    TradeSessionAdded = 0,
-    TradeSessionDone = false,
     TradeAddingBusy = false,
     TradeSearchText = "",
 }
@@ -996,6 +1022,7 @@ local function mergeAndWriteLobbyConfig(path, flagOnly)
     end
     -- Discard legacy run switches even when merging an older per-account file.
     out.Summon100, out.Summon900 = nil, nil
+    out.TradeAutoAddEnabled, out.TradeSkipEquipped = nil, nil
     local lp = LocalPlayer or Players.LocalPlayer
     if lp then
         out._PlayerName = lp.Name
@@ -1180,6 +1207,11 @@ function F.InitLobbyMetadata()
         local cMod = folder:FindFirstChild("CrateDatas")
         local curMod = folder:FindFirstChild("Currencies")
         local crMeta = folder:FindFirstChild("Crates")
+        local prices = folder:FindFirstChild("TroopsSellData")
+        if prices and prices:IsA("ModuleScript") then
+            local ok, values = pcall(require, prices)
+            if ok and type(values) == "table" then State.SellPrices = values end
+        end
         local trDatas = folder:FindFirstChild("TroopDatas")
         local trMeta = folder:FindFirstChild("Troops")
         local qdMod = folder:FindFirstChild("QuestsData")
@@ -1394,6 +1426,166 @@ local function invokeBridgeFunc(funcName, timeoutSec, ...)
     return false
 end
 
+function Sales.Equipment()
+    local data = State.PlayerData
+    if not data or type(data.EquippedTroopIds) ~= "table" then return nil end
+    local equipped = {}
+    for _, uid in pairs(data.EquippedTroopIds) do
+        if type(uid) == "string" then
+            equipped[uid] = true
+        elseif uid ~= false then
+            return nil
+        end
+    end
+    return equipped
+end
+
+function Sales.InTrade()
+    if State.ActiveTradeFolder and State.ActiveTradeFolder.Parent then return true end
+    local trades = ReplicatedStorage:FindFirstChild("Trades")
+    if not trades then return false end
+    for _, folder in ipairs(trades:GetChildren()) do
+        local a, b = folder:FindFirstChild("Player1"), folder:FindFirstChild("Player2")
+        if (a and a.Value == LocalPlayer) or (b and b.Value == LocalPlayer) then return true end
+    end
+    return false
+end
+
+function Sales.Scan()
+    local data = State.PlayerData
+    local troops = data and data.Inventory and data.Inventory.Troops
+    local equipped = Sales.Equipment()
+    if State.FetchingReplica or not State.WireReady or type(troops) ~= "table" or not equipped then
+        return nil, "Waiting for inventory and equipment data."
+    end
+    if not next(State.TroopDatas) or not next(State.SellPrices) then
+        return nil, "Waiting for unit data and sale prices."
+    end
+    local result = {IDs = {}, Counts = {}, Total = 0, Coins = 0, Protected = 0}
+    for unit, copies in pairs(troops) do
+        local meta = State.TroopDatas[unit]
+        local rarity = meta and meta.Rarity
+        local price = rarity and State.SellPrices[rarity]
+        if type(copies) == "table" then
+            for uid, copy in pairs(copies) do
+                if equipped[uid] then
+                    result.Protected = result.Protected + 1
+                elseif type(uid) == "string" and type(copy) == "table" and not copy.ReallyLocked
+                    and type(price) == "number" and price > 0 then
+                    result.Counts[rarity] = (result.Counts[rarity] or 0) + 1
+                    if Sales.Selected[rarity] then
+                        result.Total = result.Total + 1
+                        result.Coins = result.Coins + price
+                        if #result.IDs < Sales.BatchSize then result.IDs[#result.IDs + 1] = uid end
+                    end
+                end
+            end
+        end
+    end
+    return result
+end
+
+function Sales.Stop(reason)
+    Sales.Running = false
+    Sales.Status = reason or "Stopped. No further batches will be sent."
+end
+
+function Sales.Tick(now, previewOnly)
+    if State.Unloaded then return end
+    if not previewOnly and now - Sales.LastScan < 1 then return end
+    if not previewOnly then Sales.LastScan = now end
+    if not Sales.Running and not Sales.Pending and not previewOnly and not UI.InventoryPage.Visible then return end
+    if Sales.Running and (Sales.InTrade() or Offers.Armed or Offers.Job) then
+        Sales.Stop("Stopped for trade. Restart manually after trading.")
+    end
+    local result, reason = Sales.Scan()
+    if Sales.Pending then
+        local pending = Sales.Pending
+        if result then
+            local remaining = false
+            for _, copies in pairs(State.PlayerData.Inventory.Troops) do
+                if type(copies) == "table" then
+                    for _, uid in ipairs(pending.IDs) do
+                        if copies[uid] then remaining = true break end
+                    end
+                end
+                if remaining then break end
+            end
+            if not remaining then Sales.Pending = nil end
+        end
+        if Sales.Pending and now - pending.At >= 10 then
+            Sales.Pending = nil
+            Sales.Stop("Sale unconfirmed. Check your inventory before restarting.")
+        end
+    end
+    if Sales.Running and not Sales.Pending and result and not previewOnly then
+        if result.Total == 0 then
+            Sales.Status = "Running. Waiting for matching units."
+        elseif fireBridgeEvent("SellTroops", result.IDs) then
+            Sales.Pending = {At = now, IDs = result.IDs}
+            Sales.Status = string.format("Waiting for inventory update (%d units).", #result.IDs)
+        else
+            Sales.Stop("Sale unavailable. Refresh inventory before restarting.")
+        end
+    end
+    if UI.DrawInventory then UI.DrawInventory(result, reason) end
+end
+
+function Sales.Start()
+    if Sales.InTrade() or Offers.Armed or Offers.Job or Sales.Pending then
+        Sales.Status = "Finish the current sale or trade first."
+    elseif not next(Sales.Selected) then
+        Sales.Status = "Choose at least one rarity."
+    else
+        local result, reason = Sales.Scan()
+        if result then
+            Sales.Running = true
+            Sales.Status = "Running. New matching units will also be sold."
+        else
+            Sales.Status = reason
+        end
+    end
+    Sales.Tick(os.clock(), true)
+end
+
+-- OFFER LOGIC | Never accept a trade. Bind each batch to one folder and one partner.
+function Offers.Context()
+    local folder, side = State.ActiveTradeFolder, State.ActiveTradeSide
+    if not folder or not folder.Parent or not side or not State.WireReady then return end
+    local me = folder:FindFirstChild(side)
+    local other = folder:FindFirstChild(side == "Player1" and "Player2" or "Player1")
+    local accepted = folder:FindFirstChild(side .. "Accepted")
+    local items = folder:FindFirstChild(side .. "Items")
+    if not me or me.Value ~= LocalPlayer or not other or not other.Value or not items
+        or not accepted or accepted.Value ~= false then return end
+    return folder, other.Value, items, folder:FindFirstChild(side .. "Gems")
+end
+
+function Offers.Cancel(message)
+    Offers.Armed, Offers.Job = nil, nil
+    State.TradeAddingBusy = false
+    State.TradeStatusText = message or "Stopped. Review any items already in your offer."
+end
+
+function Offers.Arm(single)
+    if Offers.Armed then Offers.Cancel("Next trade disarmed.") return end
+    if Offers.Job or Sales.InTrade() or Sales.Pending then
+        State.TradeStatusText = "Finish the current trade or sale first."
+        return
+    end
+    if single and (UI.HighlightedTradeItem == "" or not UI.HighlightedTradeItem) then
+        State.TradeStatusText = "Choose a single item first."
+        return
+    end
+    if not single and not next(Offers.Selected) then
+        State.TradeStatusText = "Select at least one category first."
+        return
+    end
+    Sales.Stop("Stopped for trade.")
+    Offers.Armed = {Single = single, Expires = os.clock() + 120}
+    State.TradeStatusText = single and "Single item armed for 2 minutes." or "Selected categories armed for the next trade (2 minutes)."
+end
+
 local function parseTradeFolder(tradeObj)
     if not (tradeObj and tradeObj.Parent) then return end
     local p1 = tradeObj:FindFirstChild("Player1")
@@ -1409,11 +1601,18 @@ local function parseTradeFolder(tradeObj)
     if not mySide then return end
 
     if State.ActiveTradeFolder ~= tradeObj then
+        if Sales.Running then Sales.Stop("Stopped for trade. Restart manually after trading.") end
+        if Offers.Armed then
+            Offers.Armed.Partner = Offers.Armed.Partner or otherPlayer
+            if Offers.Armed.Folder and Offers.Armed.Folder ~= tradeObj then
+                Offers.Cancel("Trade changed.")
+            else
+                Offers.Armed.Folder = tradeObj
+            end
+        end
         State.ActiveTradeFolder = tradeObj
         State.ActiveTradeSide = mySide
         State.ActiveTradePartner = otherPlayer and otherPlayer.Name or "Player"
-        State.TradeSessionAdded = 0
-        State.TradeSessionDone = false
         State.TradeStatusText = "In Trade with @" .. State.ActiveTradePartner
     end
 end
@@ -1563,6 +1762,12 @@ local function initNetworkWire()
                     elseif entry.Index == "BoostInv" or entry.Index == "Boosts" or entry.Index == "Gamepasses" then
                         boostDirty = true
                     end
+                elseif entry.Index == "EquippedTroopIds" or entry.Index == "Inventory" then
+                    -- Never continue using pre-change unit IDs after a failed decode.
+                    State.PlayerData[entry.Index] = nil
+                    State.TradeListDirty = true
+                    Sales.Stop("Inventory data changed. Refresh before restarting.")
+                    if Offers.Job or Offers.Armed then Offers.Cancel("Refresh inventory before adding items.") end
                 end
             end
         end
@@ -1575,17 +1780,15 @@ local function initNetworkWire()
         parseTradeFolder(tradeObj)
     end)
     bindInboundEvent("TradeDeclined", function()
+        if Offers.Job or (Offers.Armed and Offers.Armed.Folder) then Offers.Cancel() end
         State.ActiveTradeFolder = nil
         State.ActiveTradeSide = nil
-        State.TradeSessionAdded = 0
-        State.TradeSessionDone = false
         State.TradeStatusText = "Trade Cancelled"
     end)
     bindInboundEvent("TradeSuccess", function()
+        if Offers.Job or (Offers.Armed and Offers.Armed.Folder) then Offers.Cancel() end
         State.ActiveTradeFolder = nil
         State.ActiveTradeSide = nil
-        State.TradeSessionAdded = 0
-        State.TradeSessionDone = false
         State.TradeStatusText = "Trade Success!"
         State.TradeListDirty = true
     end)
@@ -1602,10 +1805,9 @@ local function initNetworkWire()
         end))
         trackWireConn(tradesFolder.ChildRemoved:Connect(function(t)
             if State.ActiveTradeFolder == t then
+                if Offers.Job or (Offers.Armed and Offers.Armed.Folder) then Offers.Cancel() end
                 State.ActiveTradeFolder = nil
                 State.ActiveTradeSide = nil
-                State.TradeSessionAdded = 0
-                State.TradeSessionDone = false
                 State.TradeStatusText = "Waiting for Trade..."
             end
         end))
@@ -2386,12 +2588,7 @@ function F.GetOwnedTradeItemsSummary(filterMode, searchStr)
     local summary = {}
     if type(inv) ~= "table" then return summary end
 
-    local equippedSet = {}
-    if SharedConfig.TradeSkipEquipped and type(State.PlayerData.EquippedTroopIds) == "table" then
-        for _, eqUid in pairs(State.PlayerData.EquippedTroopIds) do
-            equippedSet[eqUid] = true
-        end
-    end
+    local equippedSet = Sales.Equipment()
 
     local query = string.lower(tostring(searchStr or ""):match("^%s*(.-)%s*$") or "")
 
@@ -2403,15 +2600,15 @@ function F.GetOwnedTradeItemsSummary(filterMode, searchStr)
                     local metaTbl = (category == "Crates") and State.CratesMeta or State.TroopsMeta
                     local dataTbl = (category == "Crates") and State.CrateDatas or State.TroopDatas
                     local meta = metaTbl and metaTbl[itemId]
-                    local isTradable = (not meta) or (meta.Tradable ~= false)
+                    local isTradable = type(meta) == "table" and meta.Tradable ~= false
 
                     if isTradable then
                         local uids = {}
                         for uid, copyData in pairs(uidMap) do
                             if type(uid) == "string" then
                                 local locked = (type(copyData) == "table" and copyData.ReallyLocked == true)
-                                local isEq = (category == "Troops" and equippedSet[uid] == true)
-                                if not locked and not isEq then
+                                local isEq = category == "Troops" and (not equippedSet or equippedSet[uid])
+                                if type(copyData) == "table" and not locked and not isEq then
                                     table.insert(uids, uid)
                                 end
                             end
@@ -2466,61 +2663,135 @@ function F.GetOwnedTradeItemsSummary(filterMode, searchStr)
     return summary
 end
 
-function F.ExecuteTradeAddBatch(forceManual)
-    if State.TradeAddingBusy or State.Unloaded then return end
-    local tradeObj = State.ActiveTradeFolder
-    local mySide = State.ActiveTradeSide
-    if not (tradeObj and tradeObj.Parent and mySide) then
-        if forceManual then State.TradeStatusText = "Not in an active trade" end
+function Offers.Start(single)
+    if State.Unloaded or Offers.Job then return end
+    local folder, partner, items, gems = Offers.Context()
+    if not folder then
+        State.TradeStatusText = "Open a trade and stay unready to add items."
         return
     end
-
-    local myItemsFolder = tradeObj:FindFirstChild(mySide .. "Items")
-    if not myItemsFolder then return end
-
-    local itemId = (UI.HighlightedTradeItem ~= "" and UI.HighlightedTradeItem) or SharedConfig.SelectedTradeCrate
-    local itemCat = (UI.HighlightedTradeCat ~= "" and UI.HighlightedTradeCat) or SharedConfig.SelectedTradeCategory
-    local allItems = F.GetOwnedTradeItemsSummary("All", "")
-    local targetEntry = nil
-    for _, entry in ipairs(allItems) do
-        if entry.ItemId == itemId and (itemCat == "" or entry.Category == itemCat) then
-            targetEntry = entry
-            break
-        end
-    end
-    if not targetEntry then
-        if forceManual then State.TradeStatusText = "0 tradable " .. tostring(itemId) end
+    if Offers.Armed and Offers.Armed.Partner and partner ~= Offers.Armed.Partner then
+        Offers.Cancel("Trade partner changed.")
         return
     end
-
-    local wantAmt = math.max(1, tonumber(SharedConfig.TradeAutoAddAmount) or 10)
-    State.TradeAddingBusy = true
-    task.spawn(function()
-        local addedNow = 0
-        for _, uid in ipairs(targetEntry.UIDs) do
-            if State.Unloaded or State.ActiveTradeFolder ~= tradeObj or not tradeObj.Parent then break end
-            if not forceManual and State.TradeSessionAdded >= wantAmt then break end
-            if forceManual and addedNow >= wantAmt then break end
-
-            if not myItemsFolder:FindFirstChild(uid) then
-                if fireBridgeEvent("AddItemToTrade", targetEntry.Category, uid) then
-                    addedNow += 1
-                    State.TradeSessionAdded += 1
-                    State.TradeStatusText = string.format("Added %d (%s) -> @%s", State.TradeSessionAdded, targetEntry.DisplayName, State.ActiveTradePartner)
-                    task.wait(0.05)
-                else
-                    break
+    if Offers.Armed then Offers.Armed.Partner = partner end
+    if Sales.Pending or State.FetchingReplica then
+        State.TradeStatusText = "Waiting for inventory to update."
+        return
+    end
+    if Offers.Armed and Offers.Armed.Single ~= single then
+        State.TradeStatusText = "Cancel the armed offer before changing modes."
+        return
+    end
+    local selected = Offers.Selected
+    if not single and not next(selected) then
+        State.TradeStatusText = "Choose units, cases or gems first."
+        return
+    end
+    local data = State.PlayerData
+    local inv = data and data.Inventory
+    local needUnits = (single and UI.HighlightedTradeCat == "Troops") or (not single and selected.Troops)
+    local needCases = (single and UI.HighlightedTradeCat == "Crates") or (not single and selected.Crates)
+    local amount = data and data.Currencies and tonumber(data.Currencies.Gems)
+    if (needUnits and (not Sales.Equipment() or not inv or not inv.Troops or not next(State.TroopsMeta)))
+        or (needCases and (not inv or not inv.Crates or not next(State.CratesMeta)))
+        or (not single and selected.Gems and (not gems or not amount)) then
+        State.TradeStatusText = "Waiting for inventory, equipment or gem data."
+        return
+    end
+    Sales.Stop("Stopped for trade.")
+    Offers.Armed = nil
+    local job = {Folder = folder, Partner = partner, Queue = {}, Index = 1, Confirmed = 0, Missed = 0}
+    if not single and selected.Gems and amount > 0 and gems.Value ~= amount then
+        job.Queue[1] = {Gems = math.floor(amount)}
+    end
+    if needUnits or needCases then
+        for _, entry in ipairs(F.GetOwnedTradeItemsSummary("All", "")) do
+            local match = entry.ItemId == UI.HighlightedTradeItem and entry.Category == UI.HighlightedTradeCat
+            if (single and match) or (not single and selected[entry.Category]) then
+                local limit = single and math.max(1, tonumber(SharedConfig.TradeAutoAddAmount) or 1) or math.huge
+                for _, uid in ipairs(entry.UIDs) do
+                    if limit <= 0 then break end
+                    if not items:FindFirstChild(uid) then
+                        job.Queue[#job.Queue + 1] = {Category = entry.Category, Id = entry.ItemId, UID = uid}
+                        limit = limit - 1
+                    end
                 end
             end
         end
-        State.TradeSessionDone = true
-        State.TradeAddingBusy = false
-    end)
+    end
+    if #job.Queue == 0 then Offers.Cancel("Nothing eligible left to add.") return end
+    Offers.Job = job
+    State.TradeAddingBusy = true
+    State.TradeStatusText = "Preparing offer for @" .. partner.Name
 end
 
--- ============================================================================
--- 6. DARK TABBED HUB UI (SINGLE-LEVEL MOBILE SCROLL, LARGER 590x410 LAYOUT)
--- ============================================================================
+function Offers.Tick(now)
+    if State.Unloaded then return end
+    if Offers.Armed then
+        local arm = Offers.Armed
+        if now >= arm.Expires then Offers.Cancel("Next trade expired.") return end
+        if State.ActiveTradeFolder then
+            if not arm.Folder then arm.Folder = State.ActiveTradeFolder end
+            if arm.Folder ~= State.ActiveTradeFolder then Offers.Cancel("Trade changed.") return end
+            Offers.Start(arm.Single)
+        elseif arm.Folder then
+            Offers.Cancel("Trade closed.")
+        end
+    end
+    local job = Offers.Job
+    if not job then return end
+    local folder, partner, items, gems = Offers.Context()
+    if folder ~= job.Folder or partner ~= job.Partner then
+        Offers.Cancel("Offer stopped. Check the current trade.")
+        return
+    end
+    local item = job.Queue[job.Index]
+    if not item then
+        Offers.Cancel(string.format("@%s  /  %d confirmed, %d skipped. Review before Ready.",
+            partner.Name, job.Confirmed, job.Missed))
+        return
+    end
+    local present = (item.Gems and gems and gems.Value == item.Gems)
+        or (item.UID and items:FindFirstChild(item.UID))
+    if present then
+        job.Confirmed = job.Confirmed + 1
+    elseif job.SentAt then
+        if now - job.SentAt < 6 then return end
+        Offers.Cancel("No update from the game. Check the offer and trade limits.")
+        return
+    else
+        local data = State.PlayerData
+        local sent = false
+        if item.Gems then
+            local balance = data and data.Currencies and tonumber(data.Currencies.Gems)
+            if gems and balance and balance >= item.Gems then
+                sent = fireBridgeEvent("SetGemsInTrade", item.Gems)
+            end
+        else
+            local map = data and data.Inventory and data.Inventory[item.Category]
+            local copy = map and map[item.Id] and map[item.Id][item.UID]
+            local units = item.Category == "Troops"
+            local equipped = Sales.Equipment()
+            local meta = (units and State.TroopsMeta or State.CratesMeta)[item.Id]
+            if type(copy) == "table" and not copy.ReallyLocked and meta and meta.Tradable ~= false
+                and (not units or (equipped and not equipped[item.UID])) then
+                sent = fireBridgeEvent("AddItemToTrade", item.Category, item.UID)
+            end
+        end
+        if sent then
+            job.SentAt = now
+            State.TradeStatusText = string.format("@%s  /  Adding %d of %d. Wait before Ready.",
+                partner.Name, job.Index, #job.Queue)
+            return
+        end
+        job.Missed = job.Missed + 1
+    end
+    job.Index = job.Index + 1
+    job.SentAt = nil
+end
+
+-- 6. SHARED UI COMPONENTS
 local function getUiParent()
     if type(gethui) == "function" then
         local ok, guiParent = pcall(gethui)
@@ -2570,7 +2841,7 @@ function UIH.MakeCard(parent, order, titleTxt)
     card.Parent = parent
     makeCorner(card, 8)
     makeStroke(card, Theme.Stroke, 1)
-    makePad(card, 10, 10, 8, 8)
+    makePad(card, 14, 14, 12, 12)
     makeList(card, 6)
     if titleTxt then
         local h = Instance.new("TextLabel")
@@ -2578,7 +2849,7 @@ function UIH.MakeCard(parent, order, titleTxt)
         h.Size = UDim2.new(1, 0, 0, 18)
         h.BackgroundTransparency = 1
         h.Font = Enum.Font.GothamBold
-        h.TextSize = 13
+        h.TextSize = 15
         h.TextXAlignment = Enum.TextXAlignment.Left
         h.TextTruncate = Enum.TextTruncate.AtEnd
         h.TextColor3 = Theme.Accent
@@ -2598,7 +2869,7 @@ function UIH.MakeRow(parent, order, h)
 end
 
 function UIH.AddCustomToggle(parent, order, labelTxt, refKey, getFn, setFn)
-    local row = UIH.MakeRow(parent, order, 28)
+    local row = UIH.MakeRow(parent, order, 32)
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.new(1, -60, 1, 0)
     lbl.BackgroundTransparency = 1
@@ -2621,7 +2892,8 @@ function UIH.AddCustomToggle(parent, order, labelTxt, refKey, getFn, setFn)
 
     local function refresh()
         local v = getFn() == true
-        btn.BackgroundColor3 = v and Theme.Green or Theme.Sidebar
+        btn.BackgroundColor3 = v and Theme.Action or Theme.Sidebar
+        btn.TextColor3 = v and Theme.Text or Theme.SubText
         btn.Text = v and "ON" or "OFF"
     end
     refresh()
@@ -2640,13 +2912,12 @@ function UIH.AddConfigToggle(parent, order, labelTxt, key)
         function(v)
             SharedConfig[key] = v
             if key == "AntiAFK" then State.AntiAFK = v end
-            if key == "TradeSkipEquipped" then State.TradeListDirty = true end
         end
     )
 end
 
 function UIH.AddCycle(parent, order, labelTxt, key, options)
-    local row = UIH.MakeRow(parent, order, 28)
+    local row = UIH.MakeRow(parent, order, 32)
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.new(0.50, 0, 1, 0)
     lbl.BackgroundTransparency = 1
@@ -2662,7 +2933,7 @@ function UIH.AddCycle(parent, order, labelTxt, key, options)
     btn.Size = UDim2.new(0.48, 0, 0, 26)
     btn.Position = UDim2.new(0.52, 0, 0.5, -13)
     btn.BackgroundColor3 = Theme.Sidebar
-    btn.Font = Enum.Font.GothamSemibold
+    btn.Font = Enum.Font.GothamMedium
     btn.TextSize = 11
     btn.TextTruncate = Enum.TextTruncate.AtEnd
     btn.TextColor3 = Theme.Accent
@@ -2682,7 +2953,7 @@ function UIH.AddCycle(parent, order, labelTxt, key, options)
 end
 
 function UIH.AddStepper(parent, order, labelTxt, key, stepVal, minVal, maxVal, fmt)
-    local row = UIH.MakeRow(parent, order, 28)
+    local row = UIH.MakeRow(parent, order, 32)
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.new(0.50, 0, 1, 0)
     lbl.BackgroundTransparency = 1
@@ -2728,7 +2999,7 @@ function UIH.AddStepper(parent, order, labelTxt, key, stepVal, minVal, maxVal, f
 end
 
 function UIH.AddButtonRow(parent, order, defs)
-    local row = UIH.MakeRow(parent, order, 28)
+    local row = UIH.MakeRow(parent, order, 32)
     local n = #defs
     local gap = 0.02
     local w = (1 - gap * (n - 1)) / n
@@ -2738,8 +3009,8 @@ function UIH.AddButtonRow(parent, order, defs)
         b.Size = UDim2.new(w, 0, 1, 0)
         b.Position = UDim2.new((i - 1) * (w + gap), 0, 0, 0)
         b.BackgroundColor3 = d.Color or Theme.Sidebar
-        b.Font = Enum.Font.GothamSemibold
-        b.TextSize = 11
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 12
         b.TextTruncate = Enum.TextTruncate.AtEnd
         b.TextColor3 = Theme.Text
         b.Text = d.Text
@@ -2833,12 +3104,13 @@ local function refreshUI()
     if UI.ClaimStatusLabel then
         UI.ClaimStatusLabel.Text = "Status: " .. State.ClaimStatusText
     end
-    if UI.TradeStatusLabel then
-        UI.TradeStatusLabel.Text = "Trade: " .. State.TradeStatusText
-    end
+    if UI.DrawOffer then UI.DrawOffer() end
     if UI.StatusLabel then
-        UI.StatusLabel.Text = string.format("%s | C:%d P:%d | Macro:%s",
-            State.WireStatus, math.floor(State.CurrentCoins), math.floor(State.CurrentPresents), tostring(SharedConfig.SelectedMacro))
+        local mode = Offers.Job and "Adding offer" or Offers.Armed and "Next trade armed"
+            or Sales.Running and "Auto sell on" or (State.WireReady and "Connected" or "Connecting")
+        UI.StatusLabel.Text = string.format("%s     /     %d coins     /     %d presents     /     %s gems",
+            mode, State.CurrentCoins, State.CurrentPresents,
+            tostring(State.PlayerData and State.PlayerData.Currencies and State.PlayerData.Currencies.Gems or "-"))
     end
 
     if State.FileListDirty and UI.RefreshMacroList then pcall(UI.RefreshMacroList) end
@@ -2940,7 +3212,7 @@ local function buildSummonTab(tabSummon)
     sumStatusLbl.Parent = cardSum
     UI.SummonStatusLabel = sumStatusLbl
 
-    local cardSell = UIH.MakeCard(tabSummon, 2, "Auto Sell On Summon")
+    local cardSell = UIH.MakeCard(tabSummon, 2, "Sell newly summoned units")
     local syncLbl = Instance.new("TextLabel")
     syncLbl.LayoutOrder = 1
     syncLbl.Size = UDim2.new(1, 0, 0, 16)
@@ -3020,7 +3292,7 @@ local function buildLiftsTab(tabLifts)
     })
 
     -- Placed directly inside tabLifts (zero nested ScrollingFrame so mobile scrolls cleanly down to ToiletHQ)
-    local cardMaps = UIH.MakeCard(tabLifts, 2, "Available Elevators (Scroll Down for All)")
+    local cardMaps = UIH.MakeCard(tabLifts, 2, "Available elevators")
     local liftContainer = Instance.new("Frame")
     liftContainer.LayoutOrder = 1
     liftContainer.Size = UDim2.new(1, 0, 0, 24)
@@ -3092,8 +3364,8 @@ local function buildLiftsTab(tabLifts)
             local b = Instance.new("TextButton")
             b.LayoutOrder = idx
             b.Size = UDim2.new(1, 0, 0, rowH)
-            b.BackgroundColor3 = isSel and Theme.Accent or Theme.Sidebar
-            b.Font = Enum.Font.GothamSemibold
+            b.BackgroundColor3 = isSel and Theme.Action or Theme.Sidebar
+            b.Font = Enum.Font.GothamMedium
             b.TextSize = 12
             b.TextXAlignment = Enum.TextXAlignment.Left
             b.TextTruncate = Enum.TextTruncate.AtEnd
@@ -3368,7 +3640,7 @@ function GemShop.TryBuy(now)
 end
 
 function GemShop.Build(tabBuy)
-    local card = UIH.MakeCard(tabBuy, 1, "Auto Buy Gems with Presents")
+    local card = UIH.MakeCard(tabBuy, 1, "Presents to gems")
     for id = 0, #GemShop.Packs do
         local mode = id
         local label = mode == 0 and "Priority (largest affordable pack)" or GemShop.Packs[mode].Label
@@ -3393,7 +3665,7 @@ end
 
 local function buildBuyTab(tabBuy)
     GemShop.Build(tabBuy)
-    local cardCrates = UIH.MakeCard(tabBuy, 2, "Event Shop: Crates (Presents)")
+    local cardCrates = UIH.MakeCard(tabBuy, 2, "Cases for presents")
     local pRow = UIH.MakeRow(cardCrates, 1, 36)
     local pLbl = Instance.new("TextLabel")
     pLbl.Size = UDim2.new(1, 0, 0, 18)
@@ -3459,14 +3731,14 @@ local function buildBuyTab(tabBuy)
             F.ReadBoostState()
             refreshUI()
         end },
-        { Text = "Buy Crate Once", Color = Theme.Accent, Callback = function()
+        { Text = "Buy Crate Once", Color = Theme.Action, Callback = function()
             F.DiscoverEventCrates()
             F.TryBuyCrateOnce(true)
             refreshUI()
         end },
     })
 
-    local cardBoosts = UIH.MakeCard(tabBuy, 3, "Event Shop: Luck & 2x Coins Boosts (Presents)")
+    local cardBoosts = UIH.MakeCard(tabBuy, 3, "Boosts for presents")
     local invLbl = Instance.new("TextLabel")
     invLbl.LayoutOrder = 1
     invLbl.Size = UDim2.new(1, 0, 0, 16)
@@ -3514,11 +3786,11 @@ local function buildBuyTab(tabBuy)
     UI.BoostBuyStatusLabel = bStLbl
 
     UIH.AddButtonRow(cardBoosts, 10, {
-        { Text = "Buy 1x Luck", Color = Theme.Accent, Callback = function()
+        { Text = "Buy 1x Luck", Color = Theme.Action, Callback = function()
             F.TryBuyBoost("2xLuckBoost", "1x Only", true)
             refreshUI()
         end },
-        { Text = "Buy 1x 2xCoins", Color = Theme.Accent, Callback = function()
+        { Text = "Buy 1x 2xCoins", Color = Theme.Action, Callback = function()
             F.TryBuyBoost("2xCoinsBoost", "1x Only", true)
             refreshUI()
         end },
@@ -3535,7 +3807,7 @@ local function buildBuyTab(tabBuy)
             F.TryUseBoost("2xCoinsBoost", true)
             refreshUI()
         end },
-        { Text = "Use All Owned", Color = Theme.Green, Callback = function()
+        { Text = "Use All Owned", Color = Theme.Action, Callback = function()
             F.ReadBoostState()
             table.clear(State.BoostUseCooldowns)
             State.ManualUseAllBoosts = true
@@ -3546,7 +3818,7 @@ local function buildBuyTab(tabBuy)
 end
 
 local function buildClaimsTab(tabClaims)
-    local cardPass = UIH.MakeCard(tabClaims, 1, "Auto-Claim Battlepass (Tiers 1-50)")
+    local cardPass = UIH.MakeCard(tabClaims, 1, "Battle pass rewards")
     local sumLbl = Instance.new("TextLabel")
     sumLbl.LayoutOrder = 1
     sumLbl.Size = UDim2.new(1, 0, 0, 16)
@@ -3575,7 +3847,7 @@ local function buildClaimsTab(tabClaims)
 
     UIH.AddConfigToggle(cardPass, 3, "Auto-Claim Battlepass Tiers", "AutoClaimBattlepass")
 
-    local cardQuests = UIH.MakeCard(tabClaims, 2, "Auto-Claim Quests & Event Missions")
+    local cardQuests = UIH.MakeCard(tabClaims, 2, "Quests and event missions")
     UIH.AddConfigToggle(cardQuests, 1, "Auto-Claim Daily Quests", "AutoClaimDailyQuests")
     UIH.AddConfigToggle(cardQuests, 2, "Auto-Claim Weekly Quests", "AutoClaimWeeklyQuests")
     UIH.AddConfigToggle(cardQuests, 3, "Auto-Claim Event Missions", "AutoClaimEventQuests")
@@ -3601,7 +3873,7 @@ local function buildClaimsTab(tabClaims)
             F.ScanReadyClaims()
             refreshUI()
         end },
-        { Text = "Claim All Ready", Color = Theme.Green, Callback = function()
+        { Text = "Claim All Ready", Color = Theme.Action, Callback = function()
             table.clear(State.ClaimCooldowns)
             State.ManualClaimBurst = true
             F.TryClaimNext(true, false)
@@ -3610,22 +3882,181 @@ local function buildClaimsTab(tabClaims)
     })
 end
 
-local function buildTradeTab(tabTrade)
-    local cardTrade = UIH.MakeCard(tabTrade, 1, "Trade Auto-Add (Crates, Mythics, Godlies & All Units)")
-    local stLbl = Instance.new("TextLabel")
-    stLbl.LayoutOrder = 1
-    stLbl.Size = UDim2.new(1, 0, 0, 18)
-    stLbl.BackgroundTransparency = 1
-    stLbl.Font = Enum.Font.Code
-    stLbl.TextSize = 11
-    stLbl.TextXAlignment = Enum.TextXAlignment.Left
-    stLbl.TextColor3 = Theme.Green
-    stLbl.Text = "Trade: Waiting for Trade..."
-    stLbl.Parent = cardTrade
-    UI.TradeStatusLabel = stLbl
+-- INVENTORY VIEW | Callbacks change the selection. Only Sales.Tick can send a sale.
+function UIH.Note(parent, order, text, height, color)
+    local label = Instance.new("TextLabel")
+    label.LayoutOrder = order
+    label.Size = UDim2.new(1, 0, 0, height or 24)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.Gotham
+    label.TextSize = 13
+    label.TextColor3 = color or Theme.SubText
+    label.TextXAlignment = Enum.TextXAlignment.Left
+    label.TextWrapped = true
+    label.Text = text
+    label.Parent = parent
+    return label
+end
 
-    UIH.AddConfigToggle(cardTrade, 2, "Auto-Add When Trade Opens", "TradeAutoAddEnabled")
-    UIH.AddConfigToggle(cardTrade, 3, "Skip Equipped Units", "TradeSkipEquipped")
+function Sales.Build(page)
+    UI.InventoryPage = page
+    local filters = UIH.MakeCard(page, 1, "Inventory sale")
+    UIH.Note(filters, 1, "Select rarities. Equipped units and cases are always excluded.", 32)
+    local buttons = {}
+    local confirmUntil = 0
+    local function selectRarity(key)
+        confirmUntil = 0
+        if Sales.Running then
+            Sales.Stop("Filter changed. Review before restarting.")
+        else
+            Sales.Status = "Choose rarities to preview a sale."
+        end
+        Sales.Selected[key] = not Sales.Selected[key] or nil
+        SharedConfig["InventorySell_" .. key] = Sales.Selected[key] == true
+        F.SaveSharedConfig()
+        Sales.Tick(os.clock(), true)
+    end
+    for first = 1, #Sales.Order, 3 do
+        local defs = {}
+        for i = first, math.min(first + 2, #Sales.Order) do
+            local key = Sales.Order[i]
+            if SharedConfig["InventorySell_" .. key] then Sales.Selected[key] = true end
+            defs[#defs+1] = {Key = key, Text = key, Callback = function() selectRarity(key) end}
+        end
+        local row = UIH.AddButtonRow(filters, 2 + first, defs)
+        for key, button in pairs(row) do buttons[key] = button end
+    end
+    local preview = UIH.Note(filters, 20, "", 32, Theme.Text)
+    preview.Font = Enum.Font.GothamBold
+    local card = UIH.MakeCard(page, 2, "Auto sell")
+    UIH.Note(card, 1, "Sells matching units now and as they arrive. Sales cannot be undone. Opening a trade stops sales.", 42)
+    local status = UIH.Note(card, 2, "", 36, Theme.Amber)
+    local actions = UIH.AddButtonRow(card, 3, {
+        {Text = "Start auto sell", Color = Theme.Action, Callback = function()
+            local now = os.clock()
+            if Sales.Running then
+                Sales.Stop()
+            elseif now < confirmUntil then
+                confirmUntil = 0
+                Sales.Start()
+            elseif next(Sales.Selected) then
+                confirmUntil = now + 6
+            else
+                Sales.Status = "Select a rarity first."
+            end
+            Sales.Tick(now, true)
+        end},
+        {Text = "Clear filters", Callback = function()
+            confirmUntil = 0
+            Sales.Stop("Filters cleared.")
+            for _, key in ipairs(Sales.Order) do
+                Sales.Selected[key] = nil
+                SharedConfig["InventorySell_" .. key] = false
+            end
+            F.SaveSharedConfig()
+            Sales.Tick(os.clock(), true)
+        end},
+        {Text = "Refresh", Callback = function()
+            confirmUntil = 0
+            Sales.Stop("Refreshed. Review your selection.")
+            task.spawn(function()
+                F.InitLobbyMetadata()
+                fetchPlayerReplica()
+                Sales.Tick(os.clock(), true)
+            end)
+        end},
+    })
+    function UI.DrawInventory(result, reason)
+        for key, button in pairs(buttons) do
+            button.BackgroundColor3 = Sales.Selected[key] and Theme.Action or Theme.Sidebar
+            button.Text = (Sales.Selected[key] and "+ " or "") .. key .. "  " ..
+                (result and tostring(result.Counts[key] or 0) or "-")
+        end
+        preview.Text = result and string.format("%d selected    /    %d coins    /    %d equipped",
+            result.Total, result.Coins, result.Protected) or reason
+        local pending = os.clock() < confirmUntil
+        actions[1].Text = Sales.Running and "Stop auto sell" or (pending and "Confirm sale" or "Start auto sell")
+        actions[1].BackgroundColor3 = (Sales.Running or pending) and Theme.Red or Theme.Action
+        status.Text = pending and "Confirm within 6 seconds to start continuous selling."
+            or (not Sales.Running and next(Sales.Selected) and Sales.Status == "Choose rarities to preview a sale."
+                and "Off. Check the selected rarities before starting." or Sales.Status)
+        status.TextColor3 = Sales.Running and Theme.Green or Theme.Amber
+    end
+    Sales.Tick(os.clock(), true)
+end
+
+-- TRADE VIEW | Category selection is separate from the original single-item picker.
+local function buildTradeTab(tabTrade)
+    local bulk = UIH.MakeCard(tabTrade, 1, "Trade offer")
+    UIH.Note(bulk, 1, "Choose categories. Equipped units stay with you. Review the offer and press Ready in the game yourself.", 42)
+    local categories = {}
+    local function redraw()
+        for key, b in pairs(categories) do
+            b.BackgroundColor3 = Offers.Selected[key] and Theme.Action or Theme.Sidebar
+        end
+    end
+    local function change(key)
+        if Offers.Job then State.TradeStatusText = "Stop adding items before changing categories." return end
+        if Offers.Armed then Offers.Cancel("Selection changed. Arm again to use it.") end
+        if key then
+            Offers.Selected[key] = not Offers.Selected[key] or nil
+        else
+            local all = true
+            for _, def in ipairs(Offers.Categories) do
+                if not Offers.Selected[def.Key] then all = false end
+            end
+            for _, def in ipairs(Offers.Categories) do Offers.Selected[def.Key] = not all or nil end
+        end
+        redraw()
+        UI.DrawOffer()
+    end
+    local definitions = {}
+    for _, def in ipairs(Offers.Categories) do
+        local key = def.Key
+        definitions[#definitions+1] = {Key = key, Text = def.Label, Callback = function() change(key) end}
+    end
+    categories = UIH.AddButtonRow(bulk, 2, definitions)
+    local summary = UIH.Note(bulk, 3, "", 24, Theme.Text)
+    local actions = UIH.AddButtonRow(bulk, 4, {
+        {Text = "Select all", Callback = function() change(nil) end},
+        {Text = "Arm next trade", Color = Theme.Action, Callback = function()
+            Offers.Arm(false)
+            UI.DrawOffer()
+        end},
+        {Text = "Add now", Color = Theme.Action, Callback = function()
+            if Offers.Job then Offers.Cancel() else Offers.Start(false) end
+            UI.DrawOffer()
+        end},
+    })
+    UI.TradeStatusLabel = UIH.Note(bulk, 5, "", 38, Theme.Green)
+    local cardTrade = UIH.MakeCard(tabTrade, 2, "Single item")
+    local target = UIH.Note(cardTrade, 1, "", 28, Theme.Text)
+    local armSingle = UIH.AddButtonRow(cardTrade, 2, {
+        {Text = "Arm selected item for next trade", Callback = function()
+            Offers.Arm(true)
+            UI.DrawOffer()
+        end},
+    })
+    function UI.DrawOffer()
+        local n = 0
+        for _, def in ipairs(Offers.Categories) do
+            local on = Offers.Selected[def.Key]
+            if on then n = n + 1 end
+            categories[def.Key].Text = (on and "+ " or "") .. def.Label
+        end
+        local data = State.PlayerData
+        local gems = data and data.Currencies and data.Currencies.Gems
+        summary.Text = string.format("%d categories selected    /    %s gems available", n, tostring(gems or "-"))
+        actions[1].Text = n == #Offers.Categories and "Clear all" or "Select all"
+        actions[2].Text = Offers.Armed and "Cancel next trade" or "Arm next trade"
+        actions[2].BackgroundColor3 = Offers.Armed and Theme.Red or Theme.Action
+        actions[3].Text = Offers.Job and "Stop adding" or "Add now"
+        actions[3].BackgroundColor3 = Offers.Job and Theme.Red or Theme.Action
+        target.Text = "Selected    /    " .. tostring(UI.HighlightedTradeItem)
+        armSingle[1].Text = Offers.Armed and "Cancel next trade" or "Arm selected item for next trade"
+        UI.TradeStatusLabel.Text = State.TradeStatusText
+    end
+    UI.DrawOffer()
 
     local amtRow = UIH.MakeRow(cardTrade, 4, 28)
     local amtLbl = Instance.new("TextLabel")
@@ -3635,7 +4066,7 @@ local function buildTradeTab(tabTrade)
     amtLbl.TextSize = 12
     amtLbl.TextXAlignment = Enum.TextXAlignment.Left
     amtLbl.TextColor3 = Theme.Text
-    amtLbl.Text = "Amount to Put:"
+    amtLbl.Text = "Quantity"
     amtLbl.Parent = amtRow
 
     local amtBox = Instance.new("TextBox")
@@ -3651,6 +4082,9 @@ local function buildTradeTab(tabTrade)
     makeCorner(amtBox, 5)
     makeStroke(amtBox, Theme.Stroke, 1)
 
+    local function cancelArmedQuantity()
+        if Offers.Armed and Offers.Armed.Single then Offers.Cancel("Quantity changed. Arm again.") end
+    end
     local function syncAmtBox()
         UI.SuppressTradeBox = true
         amtBox.Text = tostring(SharedConfig.TradeAutoAddAmount)
@@ -3660,6 +4094,7 @@ local function buildTradeTab(tabTrade)
     trackConn(amtBox.FocusLost:Connect(function()
         if UI.SuppressTradeBox then return end
         local n = math.clamp(math.floor(tonumber(amtBox.Text) or 10), 1, 999)
+        if n ~= SharedConfig.TradeAutoAddAmount then cancelArmedQuantity() end
         SharedConfig.TradeAutoAddAmount = n
         syncAmtBox()
         F.SaveSharedConfig()
@@ -3677,6 +4112,7 @@ local function buildTradeTab(tabTrade)
         b.Parent = amtRow
         makeCorner(b, 4)
         trackConn(b.Activated:Connect(function()
+            cancelArmedQuantity()
             SharedConfig.TradeAutoAddAmount = val
             syncAmtBox()
             F.SaveSharedConfig()
@@ -3684,14 +4120,14 @@ local function buildTradeTab(tabTrade)
     end
     quickAmt(0.72, "5", 5)
     quickAmt(0.815, "10", 10)
-    quickAmt(0.91, "All", 999)
+    quickAmt(0.91, "999", 999)
 
     UIH.AddButtonRow(cardTrade, 5, {
-        { Text = "Fast Add Now", Color = Theme.Green, Callback = function()
-            F.ExecuteTradeAddBatch(true)
+        { Text = "Add selected item", Color = Theme.Action, Callback = function()
+            Offers.Start(true)
             refreshUI()
         end },
-        { Text = "Refresh Inv", Color = Theme.Sidebar, Callback = function()
+        { Text = "Refresh inventory", Color = Theme.Sidebar, Callback = function()
             task.spawn(function()
                 F.InitLobbyMetadata()
                 fetchPlayerReplica()
@@ -3701,14 +4137,14 @@ local function buildTradeTab(tabTrade)
         end },
     })
 
-    local cardInv = UIH.MakeCard(tabTrade, 2, "Inventory (Click to Highlight Target)")
+    local cardInv = UIH.MakeCard(tabTrade, 3, "Choose a single item")
     local filterBtns = nil
     local function setFilter(fMode)
         SharedConfig.TradeFilterMode = fMode
         F.SaveSharedConfig()
         if filterBtns then
             for k, btn in pairs(filterBtns) do
-                btn.BackgroundColor3 = (k == fMode) and Theme.Accent or Theme.Sidebar
+                btn.BackgroundColor3 = (k == fMode) and Theme.Action or Theme.Sidebar
             end
         end
         State.TradeListDirty = true
@@ -3722,14 +4158,14 @@ local function buildTradeTab(tabTrade)
         { Key = "Units", Text = "Units", Color = Theme.Sidebar, Callback = function() setFilter("Units") end },
     })
     for k, btn in pairs(filterBtns) do
-        btn.BackgroundColor3 = (k == SharedConfig.TradeFilterMode) and Theme.Accent or Theme.Sidebar
+        btn.BackgroundColor3 = (k == SharedConfig.TradeFilterMode) and Theme.Action or Theme.Sidebar
     end
 
     local searchRow = UIH.MakeRow(cardInv, 2, 28)
     local searchBox = Instance.new("TextBox")
     searchBox.Size = UDim2.new(1, 0, 1, 0)
     searchBox.BackgroundColor3 = Theme.Sidebar
-    searchBox.Font = Enum.Font.GothamSemibold
+    searchBox.Font = Enum.Font.GothamMedium
     searchBox.TextSize = 11
     searchBox.TextColor3 = Theme.Text
     searchBox.PlaceholderText = "Search unit, crate, godly, mythic..."
@@ -3766,7 +4202,7 @@ local function buildTradeTab(tabTrade)
             empty.Font = Enum.Font.Code
             empty.TextSize = 11
             empty.TextColor3 = Theme.SubText
-            empty.Text = "No matching tradable items (Click Refresh Inv)"
+            empty.Text = "No matching tradable items (Click Refresh inventory)"
             empty.Parent = itemsContainer
             State.TradeListDirty = false
             if UI.UpdateAllCanvases then UI.UpdateAllCanvases() end
@@ -3784,8 +4220,8 @@ local function buildTradeTab(tabTrade)
             local fb = Instance.new("TextButton")
             fb.LayoutOrder = idx
             fb.Size = UDim2.new(1, 0, 0, 28)
-            fb.BackgroundColor3 = isSel and Theme.Accent or Theme.Sidebar
-            fb.Font = Enum.Font.GothamSemibold
+            fb.BackgroundColor3 = isSel and Theme.Action or Theme.Sidebar
+            fb.Font = Enum.Font.GothamMedium
             fb.TextSize = 11
             fb.TextXAlignment = Enum.TextXAlignment.Left
             fb.TextTruncate = Enum.TextTruncate.AtEnd
@@ -3796,6 +4232,7 @@ local function buildTradeTab(tabTrade)
             if isSel then makeStroke(fb, Theme.Green, 1.3) end
 
             trackConn(fb.Activated:Connect(function()
+                if Offers.Armed and Offers.Armed.Single then Offers.Cancel("Selected item changed. Arm again.") end
                 SharedConfig.SelectedTradeCrate = item.ItemId
                 SharedConfig.SelectedTradeCategory = item.Category
                 UI.HighlightedTradeItem = item.ItemId
@@ -3810,7 +4247,7 @@ local function buildTradeTab(tabTrade)
 end
 
 local function buildMacroTab(tabMacro)
-    local cardFiles = UIH.MakeCard(tabMacro, 1, "Pre-Select Macro (Click to Highlight -> Load)")
+    local cardFiles = UIH.MakeCard(tabMacro, 1, "Choose a macro")
     local infoLbl = Instance.new("TextLabel")
     infoLbl.LayoutOrder = 1
     infoLbl.Size = UDim2.new(1, 0, 0, 18)
@@ -3823,7 +4260,7 @@ local function buildMacroTab(tabMacro)
     infoLbl.Parent = cardFiles
 
     UIH.AddButtonRow(cardFiles, 2, {
-        { Text = "Load Selected", Color = Theme.Accent, Callback = function()
+        { Text = "Load Selected", Color = Theme.Action, Callback = function()
             local target = (UI.HighlightedMacro ~= "" and UI.HighlightedMacro) or SharedConfig.SelectedMacro
             F.LoadMacroIntoConfig(target)
             refreshUI()
@@ -3927,8 +4364,8 @@ local function buildMacroTab(tabMacro)
             local fb = Instance.new("TextButton")
             fb.LayoutOrder = idx
             fb.Size = UDim2.new(1, 0, 0, 26)
-            fb.BackgroundColor3 = isHighlighted and Theme.Accent or Theme.Sidebar
-            fb.Font = Enum.Font.GothamSemibold
+            fb.BackgroundColor3 = isHighlighted and Theme.Action or Theme.Sidebar
+            fb.Font = Enum.Font.GothamMedium
             fb.TextSize = 11
             fb.TextXAlignment = Enum.TextXAlignment.Left
             fb.TextTruncate = Enum.TextTruncate.AtEnd
@@ -3948,7 +4385,7 @@ local function buildMacroTab(tabMacro)
         if UI.UpdateAllCanvases then UI.UpdateAllCanvases() end
     end
 
-    local cardPre = UIH.MakeCard(tabMacro, 2, "Replay Pre-Config (Saves for Match)")
+    local cardPre = UIH.MakeCard(tabMacro, 2, "Replay settings")
     UIH.AddCycle(cardPre, 1, "Replay Timing Mode", "PlaybackTimingOverride", TIMING_MODES)
     UIH.AddConfigToggle(cardPre, 2, "Auto-Replay On Match Start", "AutoPlayMacro")
     UIH.AddConfigToggle(cardPre, 3, "Safe Pacing", "SafePacing")
@@ -3957,7 +4394,7 @@ local function buildMacroTab(tabMacro)
 end
 
 local function buildMatchTab(tabMatch)
-    local cardVote = UIH.MakeCard(tabMatch, 1, "Match Voting & Wave Skip Pre-Config")
+    local cardVote = UIH.MakeCard(tabMatch, 1, "Voting and wave skips")
     UIH.AddConfigToggle(cardVote, 1, "Auto-Vote Difficulty", "AutoVoteDifficulty")
     UIH.AddConfigToggle(cardVote, 2, "Auto-Detect Event Difficulty", "AutoDetectEventDiff")
     UIH.AddCycle(cardVote, 3, "Target Difficulty", "TargetDifficulty", DIFFICULTIES)
@@ -3978,7 +4415,7 @@ local function buildMatchTab(tabMatch)
     noSkipBox.Size = UDim2.new(0.48, 0, 0, 26)
     noSkipBox.Position = UDim2.new(0.52, 0, 0.5, -13)
     noSkipBox.BackgroundColor3 = Theme.Sidebar
-    noSkipBox.Font = Enum.Font.GothamSemibold
+    noSkipBox.Font = Enum.Font.GothamMedium
     noSkipBox.TextSize = 11
     noSkipBox.TextColor3 = Theme.Text
     noSkipBox.PlaceholderText = "e.g. 5-15, 49+"
@@ -4006,7 +4443,7 @@ local function buildMatchTab(tabMatch)
     UIH.AddConfigToggle(cardVote, 7, "Sync All Config (Multi-Acc)", "SyncConfigMultiAcc")
     UIH.AddConfigToggle(cardVote, 8, "Auto-Skip Intermission", "AutoSkipIntermission")
 
-    local cardEnd = UIH.MakeCard(tabMatch, 2, "End-of-Match & Safety")
+    local cardEnd = UIH.MakeCard(tabMatch, 2, "After the match")
     UIH.AddCycle(cardEnd, 1, "End Action", "AutoEndAction", END_ACTIONS)
     UIH.AddStepper(cardEnd, 2, "End Action Delay", "AutoEndDelay", 0.5, 0.0, 10.0, "%.1fs")
     UIH.AddConfigToggle(cardEnd, 3, "Anti-AFK", "AntiAFK")
@@ -4059,7 +4496,7 @@ local function buildUI()
     title.TextXAlignment = Enum.TextXAlignment.Left
     title.TextTruncate = Enum.TextTruncate.AtEnd
     title.TextColor3 = Theme.Text
-    title.Text = "LEGACY TTD // LOBBY"
+    title.Text = "Legacy    /    Lobby"
     title.Parent = top
 
     local body = Instance.new("Frame")
@@ -4194,8 +4631,8 @@ local function buildUI()
         b.Size = UDim2.fromOffset(w, 26)
         b.Position = UDim2.new(1, xOff, 0.5, -13)
         b.BackgroundColor3 = bgCol
-        b.Font = Enum.Font.GothamSemibold
-        b.TextSize = 11
+        b.Font = Enum.Font.GothamMedium
+        b.TextSize = 12
         b.TextColor3 = Theme.Text
         b.Text = txt
         b.ZIndex = 12
@@ -4274,25 +4711,29 @@ local function buildUI()
     end))
 
     local side = Instance.new("Frame")
-    side.Size = UDim2.new(0, 112, 1, 0)
+    side.Size = UDim2.new(0, 128, 1, 0)
     side.BackgroundColor3 = Theme.Sidebar
     side.BorderSizePixel = 0
     side.Active = true
     side.Parent = body
     makePad(side, 8, 8, 8, 8)
-    makeList(side, 5)
-    bindDragHandle(side)
+    makeList(side, 6)
 
     local content = Instance.new("Frame")
-    content.Size = UDim2.new(1, -112, 1, 0)
-    content.Position = UDim2.fromOffset(112, 0)
+    content.Size = UDim2.new(1, -128, 1, 0)
+    content.Position = UDim2.fromOffset(128, 0)
     content.BackgroundTransparency = 1
     content.Parent = body
 
     local tabs, tabButtons = {}, {}
     local function selectTab(name)
         for k, p in pairs(tabs) do p.Visible = (k == name) end
-        for k, b in pairs(tabButtons) do b.BackgroundColor3 = (k == name) and Theme.Accent or Theme.Card end
+        title.Text = "Legacy    /    " .. name
+        for k, b in pairs(tabButtons) do
+            b.BackgroundColor3 = k == name and Theme.Action or Theme.Sidebar
+            b.TextColor3 = k == name and Theme.Text or Theme.SubText
+        end
+        if name == "Inventory" then Sales.Tick(os.clock(), true) end
         local entry = tabPages[name]
         if entry then
             updatePageCanvas(entry)
@@ -4305,12 +4746,13 @@ local function buildUI()
     local function createTab(name, order)
         local btn = Instance.new("TextButton")
         btn.LayoutOrder = order
-        btn.Size = UDim2.new(1, 0, 0, 32)
         btn.BackgroundColor3 = Theme.Card
-        btn.Font = Enum.Font.GothamSemibold
-        btn.TextSize = 12
+        btn.Font = Enum.Font.GothamMedium
         btn.TextColor3 = Theme.Text
-        btn.Text = name
+        btn.Text = "   " .. name
+        btn.TextXAlignment = Enum.TextXAlignment.Left
+        btn.TextSize = 14
+        btn.Size = UDim2.new(1, 0, 0, 37)
         btn.Parent = side
         makeCorner(btn, 6)
         tabButtons[name] = btn
@@ -4319,7 +4761,7 @@ local function buildUI()
         page.Size = UDim2.fromScale(1, 1)
         page.BackgroundTransparency = 1
         page.BorderSizePixel = 0
-        page.ScrollBarThickness = 9
+        page.ScrollBarThickness = 5
         page.ScrollBarImageColor3 = Theme.Accent
         page.ScrollBarImageTransparency = 0.2
         page.ScrollingDirection = Enum.ScrollingDirection.Y
@@ -4340,15 +4782,17 @@ local function buildUI()
         return page
     end
 
-    buildSummonTab(createTab("Summon", 1))
-    buildLiftsTab(createTab("Lifts", 2))
-    buildBuyTab(createTab("Buy", 3))
-    buildClaimsTab(createTab("Claims", 4))
-    buildTradeTab(createTab("Trade", 5))
-    buildMacroTab(createTab("Macro", 6))
-    buildMatchTab(createTab("Match", 7))
-
-    selectTab("Summon")
+    -- PAGE REGISTRY | One entry per sidebar button, in display order.
+    local pages = {
+        {"Inventory", Sales.Build}, {"Trade", buildTradeTab},
+        {"Event shop", buildBuyTab}, {"Summon", buildSummonTab},
+        {"Claims", buildClaimsTab}, {"Lifts", buildLiftsTab},
+        {"Macros", buildMacroTab}, {"Match", buildMatchTab},
+    }
+    for index, page in ipairs(pages) do
+        page[2](createTab(page[1], index))
+    end
+    selectTab("Inventory")
     updateResponsiveLayout(true)
 
     ENV.RetroToiletsLobbyHub = {
@@ -4683,17 +5127,13 @@ local function processTradeTick()
     end
 
     if not State.ActiveTradeFolder.Parent then
+        if Offers.Job or (Offers.Armed and Offers.Armed.Folder) then Offers.Cancel() end
         State.ActiveTradeFolder = nil
         State.ActiveTradeSide = nil
-        State.TradeSessionAdded = 0
-        State.TradeSessionDone = false
         State.TradeStatusText = "Waiting for Trade..."
         return
     end
 
-    if SharedConfig.TradeAutoAddEnabled and not State.TradeSessionDone and not State.TradeAddingBusy then
-        F.ExecuteTradeAddBatch(false)
-    end
 end
 
 -- ============================================================================
@@ -4772,6 +5212,7 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     if LoopTimers.BuyElapsed >= 0.45 then
         LoopTimers.BuyElapsed = 0
         processBuyTick()
+        Sales.Tick(os.clock(), false)
     end
 
     if LoopTimers.BoostUseElapsed >= Config.BoostUseInterval then
@@ -4787,5 +5228,6 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
     if LoopTimers.TradeElapsed >= 0.20 then
         LoopTimers.TradeElapsed = 0
         processTradeTick()
+        Offers.Tick(os.clock())
     end
 end))
