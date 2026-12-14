@@ -695,6 +695,8 @@ local Theme = {
 local State = {
     Unloaded = false,
     Minimized = false,
+    -- AutoSell holds preferences. Only ActiveSummonSell controls this session's sales.
+    ActiveSummonSell = {},
     SellOnSummon = false,
     RememberSummonSell = false,
     Check900 = false,
@@ -1027,10 +1029,17 @@ local function mergeAndWriteLobbyConfig(path, flagOnly)
     end
     -- Discard legacy run switches even when merging an older per-account file.
     -- Restore only when explicitly requested on this account, even with shared configs.
-    out.RememberSummonSell, out.RestoreSummonSell = nil, nil
+    out.RememberSummonSell, out.RestoreSummonSell, out.SummonSellActiveKeys = nil, nil, nil
     if path == getPlayerConfigFile() then
         out.RememberSummonSell = State.RememberSummonSell == true
         out.RestoreSummonSell = State.RememberSummonSell == true and State.SellOnSummon == true
+        if out.RestoreSummonSell then
+            local active = {}
+            for _, key in ipairs(RARITY_KEYS) do
+                active[key] = State.ActiveSummonSell[key] == true
+            end
+            out.SummonSellActiveKeys = active
+        end
     end
     out.Summon100, out.Summon900 = nil, nil
     out.TradeAutoAddEnabled, out.TradeSkipEquipped = nil, nil
@@ -1064,6 +1073,7 @@ function F.SaveSharedConfig()
 end
 
 function F.LoadSharedConfig()
+    local restoredKeys
     State.RememberSummonSell, State.SellOnSummon = false, false
     pcall(function()
         local playerFile = getPlayerConfigFile()
@@ -1071,6 +1081,9 @@ function F.LoadSharedConfig()
         if perOk and type(perTbl) == "table" and perTbl.RememberSummonSell == true then
             State.RememberSummonSell = true
             State.SellOnSummon = perTbl.RestoreSummonSell == true
+            if type(perTbl.SummonSellActiveKeys) == "table" then
+                restoredKeys = perTbl.SummonSellActiveKeys
+            end
         end
         local sharedOk, sharedTbl = readJsonWithRetry(SHARED_MULTI_FILE)
         local chosen = nil
@@ -1142,6 +1155,11 @@ function F.LoadSharedConfig()
                 State.AutoSell[rarityKey] = v
             end
         end
+    end
+    -- Old profiles have only the saved list. New ones restore the exact per-account subset.
+    for _, key in ipairs(RARITY_KEYS) do
+        State.ActiveSummonSell[key] = State.SellOnSummon and State.AutoSell[key] == true
+            and (restoredKeys == nil or restoredKeys[key] == true)
     end
     UI.HighlightedMacro = tostring(SharedConfig.SelectedMacro or "")
     UI.HighlightedLiftMap = tostring(SharedConfig.SelectedLiftMap or "")
@@ -2394,7 +2412,30 @@ end
 local SummonFilters = {}
 
 function SummonFilters.Enabled(key)
-    return State.SellOnSummon == true and State.AutoSell[key] == true
+    return State.SellOnSummon == true and State.ActiveSummonSell[key] == true
+end
+
+-- Both shop clicks and hub clicks take this path. Never copy other rows from the shop.
+function SummonFilters.SetOne(key, value)
+    State.ActiveSummonSell[key] = value
+    State.AutoSell[key] = value
+    State.SellOnSummon = false
+    for _, k in ipairs(RARITY_KEYS) do
+        if State.ActiveSummonSell[k] then
+            State.SellOnSummon = true
+            break
+        end
+    end
+    SummonFilters.Sync()
+end
+
+-- Only the master switch resumes the whole saved selection.
+function SummonFilters.SetMaster(value)
+    State.SellOnSummon = value
+    for _, key in ipairs(RARITY_KEYS) do
+        State.ActiveSummonSell[key] = value and State.AutoSell[key] == true
+    end
+    SummonFilters.Sync()
 end
 
 function SummonFilters.Read(button)
@@ -2449,16 +2490,8 @@ function SummonFilters.Attach(key, button)
             if SummonFilters.Button(folder, key) ~= button then return end
             local value = SummonFilters.Read(button)
             if value == nil or value == SummonFilters.Enabled(key) then return end
-            if value and not State.SellOnSummon then
-                -- A native click enables only the choices actually active in the shop.
-                for _, k in ipairs(RARITY_KEYS) do
-                    State.AutoSell[k] = SummonFilters.Read(SummonFilters.Button(folder, k)) == true
-                end
-                State.SellOnSummon = true
-            end
-            State.AutoSell[key] = value
             binding.Attempts, binding.RetryAt = 0, 0
-            SummonFilters.Sync()
+            SummonFilters.SetOne(key, value)
             F.SaveSharedConfig()
         end)
     end)
@@ -2470,6 +2503,7 @@ function SummonFilters.Sync()
     local folder = SummonFilters.Folder()
     local now = os.clock()
     local active, missing, pending, mismatch = 0, 0, 0, 0
+    local paused = ""
     for _, key in ipairs(RARITY_KEYS) do
         local button = SummonFilters.Button(folder, key)
         local binding = GameSyncHooks[key]
@@ -2479,7 +2513,11 @@ function SummonFilters.Sync()
         end
         if button and not binding then binding = SummonFilters.Attach(key, button) end
         local wanted = SummonFilters.Enabled(key)
-        if wanted then active = active + 1 end
+        if wanted then
+            active = active + 1
+        elseif State.AutoSell[key] then
+            paused = paused == "" and key or (paused .. ", " .. key)
+        end
         local actual = SummonFilters.Read(button)
         if actual == nil then
             missing = missing + 1
@@ -2508,10 +2546,13 @@ function SummonFilters.Sync()
             end
         end
     end
-    local state = "Off. Saved rarities are inactive."
-    if State.SellOnSummon then
-        state = active == 0 and "Choose a rarity to sell." or string.format("Selling %d selected rarities.", active)
+    local state = "Tap a rarity to turn it on."
+    if active > 0 then
+        state = string.format("%d active.", active)
+    elseif paused ~= "" then
+        state = "Auto Sell is off. Turn it on to resume the list."
     end
+    if paused ~= "" then state = state .. "  Paused: " .. paused .. "." end
     local shop = "Shop synced."
     if mismatch > 0 then
         shop = "Shop differs. Match the switches in the game for manual summons."
@@ -2976,7 +3017,7 @@ function UIH.MakeRow(parent, order, h)
     return r
 end
 
-function UIH.AddCustomToggle(parent, order, labelTxt, refKey, getFn, setFn, savedOnly)
+function UIH.AddCustomToggle(parent, order, labelTxt, refKey, getFn, setFn)
     local row = UIH.MakeRow(parent, order, 32)
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.new(1, -60, 1, 0)
@@ -3000,10 +3041,9 @@ function UIH.AddCustomToggle(parent, order, labelTxt, refKey, getFn, setFn, save
 
     local function refresh()
         local v = getFn() == true
-        local inactive = v and savedOnly and savedOnly()
-        btn.BackgroundColor3 = (v and not inactive) and Theme.Action or Theme.Sidebar
-        btn.TextColor3 = inactive and Theme.Amber or (v and Theme.Text or Theme.SubText)
-        btn.Text = inactive and "SAVED" or (v and "ON" or "OFF")
+        btn.BackgroundColor3 = v and Theme.Action or Theme.Sidebar
+        btn.TextColor3 = v and Theme.Text or Theme.SubText
+        btn.Text = v and "ON" or "OFF"
     end
     refresh()
     UI.ToggleRefreshers[refKey] = refresh
@@ -3323,7 +3363,7 @@ local function buildSummonTab(tabSummon)
     local cardSell = UIH.MakeCard(tabSummon, 2, "Sell newly summoned units")
     local syncLbl = Instance.new("TextLabel")
     syncLbl.LayoutOrder = 1
-    syncLbl.Size = UDim2.new(1, 0, 0, 38)
+    syncLbl.Size = UDim2.new(1, 0, 0, 52)
     syncLbl.TextWrapped = true
     syncLbl.BackgroundTransparency = 1
     syncLbl.Font = Enum.Font.Code
@@ -3336,10 +3376,7 @@ local function buildSummonTab(tabSummon)
 
     UIH.AddCustomToggle(cardSell, 2, "Auto Sell on Summon", "SellOnSummon",
         function() return State.SellOnSummon end,
-        function(v)
-            State.SellOnSummon = v
-            SummonFilters.Sync()
-        end
+        SummonFilters.SetMaster
     )
     UIH.AddCustomToggle(cardSell, 3, "Remember Auto Sell on rejoin", "RememberSummonSell",
         function() return State.RememberSummonSell end,
@@ -3347,12 +3384,8 @@ local function buildSummonTab(tabSummon)
     )
     for idx, rarityKey in ipairs(RARITY_KEYS) do
         UIH.AddCustomToggle(cardSell, idx + 3, "Sell " .. rarityKey, "AutoSell_" .. rarityKey,
-            function() return State.AutoSell[rarityKey] end,
-            function(v)
-                State.AutoSell[rarityKey] = v
-                SummonFilters.Sync()
-            end,
-            function() return not State.SellOnSummon end
+            function() return SummonFilters.Enabled(rarityKey) end,
+            function(v) SummonFilters.SetOne(rarityKey, v) end
         )
     end
 end
