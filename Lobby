@@ -702,6 +702,7 @@ local State = {
     Check900 = false,
     Check100 = false,
     AntiAFK = true,
+    FPSCap = 60,
     CurrentCoins = 0,
     CurrentPresents = 0,
     PresentCurrencyId = nil,
@@ -1031,6 +1032,7 @@ local function mergeAndWriteLobbyConfig(path, flagOnly)
     -- Restore only when explicitly requested on this account, even with shared configs.
     out.RememberSummonSell, out.RestoreSummonSell, out.SummonSellActiveKeys = nil, nil, nil
     if path == getPlayerConfigFile() then
+        out.FPSCap = math.clamp(math.floor((tonumber(State.FPSCap) or 60) + 0.5), 1, 60)
         out.RememberSummonSell = State.RememberSummonSell == true
         out.RestoreSummonSell = State.RememberSummonSell == true and State.SellOnSummon == true
         if out.RestoreSummonSell then
@@ -1049,6 +1051,39 @@ local function mergeAndWriteLobbyConfig(path, flagOnly)
         out._UserId = lp.UserId
     end
     return writeJsonAtomic(path, out)
+end
+
+function F.ApplyFpsCap(fps)
+    local v = math.clamp(math.floor((tonumber(fps) or 60) + 0.5), 1, 60)
+    State.FPSCap = v
+    local fn = setfpscap or set_fps_cap
+    if type(fn) == "function" then
+        pcall(fn, v)
+    end
+    return v
+end
+
+function F.SaveFpsCap(fps)
+    local v = F.ApplyFpsCap(fps)
+    pcall(function()
+        if not writefile then return end
+        F.EnsureFolders()
+        local playerFile = getPlayerConfigFile()
+        local ok, existing, existed = readJsonWithRetry(playerFile)
+        if existed and not ok then return end
+        local out = {}
+        if ok and type(existing) == "table" then
+            for k, val in pairs(existing) do out[k] = val end
+        end
+        out.FPSCap = v
+        local lp = LocalPlayer or Players.LocalPlayer
+        if lp then
+            out._PlayerName = lp.Name
+            out._UserId = lp.UserId
+        end
+        writeJsonAtomic(playerFile, out)
+    end)
+    return v
 end
 
 function F.SaveSharedConfig()
@@ -1078,6 +1113,11 @@ function F.LoadSharedConfig()
     pcall(function()
         local playerFile = getPlayerConfigFile()
         local perOk, perTbl = readJsonWithRetry(playerFile)
+        if perOk and type(perTbl) == "table" and tonumber(perTbl.FPSCap) then
+            State.FPSCap = math.clamp(math.floor(tonumber(perTbl.FPSCap) + 0.5), 1, 60)
+        else
+            State.FPSCap = 60
+        end
         if perOk and type(perTbl) == "table" and perTbl.RememberSummonSell == true then
             State.RememberSummonSell = true
             State.SellOnSummon = perTbl.RestoreSummonSell == true
@@ -1143,6 +1183,7 @@ function F.LoadSharedConfig()
     State.Check900 = false
     State.Check100 = false
     State.AntiAFK = SharedConfig.AntiAFK ~= false
+    F.ApplyFpsCap(State.FPSCap)
     for _, key in ipairs(RARITY_KEYS) do
         State.AutoSell[key] = SharedConfig["AutoSell" .. key] == true
     end
@@ -3277,6 +3318,7 @@ local function unloadHub()
         Connections[i] = nil
     end
     for _, key in ipairs(RARITY_KEYS) do SummonFilters.Detach(key) end
+    pcall(F.ApplyFpsCap, 60)
     if UI.ScreenGui then
         pcall(function() UI.ScreenGui:Destroy() end)
         UI.ScreenGui = nil
@@ -4586,6 +4628,102 @@ local function buildMatchTab(tabMatch)
     UIH.AddCycle(cardEnd, 1, "End Action", "AutoEndAction", END_ACTIONS)
     UIH.AddStepper(cardEnd, 2, "End Action Delay", "AutoEndDelay", 0.5, 0.0, 10.0, "%.1fs")
     UIH.AddConfigToggle(cardEnd, 3, "Anti-AFK", "AntiAFK")
+
+    do
+        local val = math.clamp(math.floor((tonumber(State.FPSCap) or 60) + 0.5), 1, 60)
+        local wrap = Instance.new("Frame")
+        wrap.LayoutOrder = 4
+        wrap.Size = UDim2.new(1, 0, 0, 44)
+        wrap.BackgroundColor3 = Theme.Sidebar
+        wrap.BorderSizePixel = 0
+        wrap.Parent = cardEnd
+        makeCorner(wrap, 6)
+        makeStroke(wrap, Theme.Stroke, 1)
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Size = UDim2.new(0.62, 0, 0, 18)
+        lbl.Position = UDim2.fromOffset(10, 4)
+        lbl.BackgroundTransparency = 1
+        lbl.Font = Enum.Font.Gotham
+        lbl.TextSize = 12
+        lbl.TextXAlignment = Enum.TextXAlignment.Left
+        lbl.TextColor3 = Theme.Text
+        lbl.Text = "FPS Cap (Per Account)"
+        lbl.Parent = wrap
+
+        local read = Instance.new("TextLabel")
+        read.Size = UDim2.new(0.35, -10, 0, 18)
+        read.Position = UDim2.new(0.65, 0, 0, 4)
+        read.BackgroundTransparency = 1
+        read.Font = Enum.Font.GothamBold
+        read.TextSize = 12
+        read.TextXAlignment = Enum.TextXAlignment.Right
+        read.TextColor3 = Theme.Accent
+        read.Text = tostring(val) .. " FPS"
+        read.Parent = wrap
+
+        local track = Instance.new("Frame")
+        track.Size = UDim2.new(1, -20, 0, 6)
+        track.Position = UDim2.fromOffset(10, 29)
+        track.BackgroundColor3 = Theme.Bg
+        track.BorderSizePixel = 0
+        track.Parent = wrap
+        makeCorner(track, 3)
+
+        local ratio = (val - 1) / 59
+        local fill = Instance.new("Frame")
+        fill.Size = UDim2.new(ratio, 0, 1, 0)
+        fill.BackgroundColor3 = Theme.Accent
+        fill.BorderSizePixel = 0
+        fill.Parent = track
+        makeCorner(fill, 3)
+
+        local knob = Instance.new("Frame")
+        knob.Size = UDim2.fromOffset(14, 14)
+        knob.AnchorPoint = Vector2.new(0.5, 0.5)
+        knob.Position = UDim2.fromScale(ratio, 0.5)
+        knob.BackgroundColor3 = Theme.Text
+        knob.BorderSizePixel = 0
+        knob.Parent = track
+        makeCorner(knob, 7)
+
+        local hit = Instance.new("TextButton")
+        hit.Size = UDim2.new(1, 0, 0, 26)
+        hit.Position = UDim2.fromOffset(0, 18)
+        hit.BackgroundTransparency = 1
+        hit.Text = ""
+        hit.Parent = wrap
+
+        local sliding = false
+        local function setFromX(absX)
+            local w = math.max(1, track.AbsoluteSize.X)
+            local r = math.clamp((absX - track.AbsolutePosition.X) / w, 0, 1)
+            val = math.clamp(math.floor(1 + r * 59 + 0.5), 1, 60)
+            local snapped = (val - 1) / 59
+            fill.Size = UDim2.new(snapped, 0, 1, 0)
+            knob.Position = UDim2.fromScale(snapped, 0.5)
+            read.Text = tostring(val) .. " FPS"
+            F.ApplyFpsCap(val)
+        end
+
+        trackConn(hit.InputBegan:Connect(function(input)
+            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                sliding = true
+                setFromX(input.Position.X)
+            end
+        end))
+        trackConn(UserInputService.InputChanged:Connect(function(input)
+            if sliding and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+                setFromX(input.Position.X)
+            end
+        end))
+        trackConn(UserInputService.InputEnded:Connect(function(input)
+            if sliding and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+                sliding = false
+                F.SaveFpsCap(val)
+            end
+        end))
+    end
 end
 
 local function buildUI()
