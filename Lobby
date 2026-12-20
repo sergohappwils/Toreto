@@ -5459,6 +5459,7 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
 
     if LoopTimers.SyncElapsed >= Config.SyncInterval then
         LoopTimers.SyncElapsed = 0
+        F.ApplyFpsCap(State.FPSCap)
         checkWireReady()
         if State.WireReady and State.PlayerData == nil and not State.FetchingReplica and (os.clock() - State.LastReplicaFetchAt) >= 8.0 then
             task.spawn(fetchPlayerReplica)
@@ -5510,5 +5511,32 @@ trackConn(RunService.Heartbeat:Connect(function(dt)
         Offers.Tick(os.clock())
     end
 end))
+
+do
+    local function reapplyFpsSoon()
+        if State.Unloaded then return end
+        local now = os.clock()
+        if (now - (State.LastFpsReapplyAt or 0)) < 0.15 then return end
+        State.LastFpsReapplyAt = now
+        F.ApplyFpsCap(State.FPSCap)
+        task.delay(0.08, function()
+            if not State.Unloaded then
+                F.ApplyFpsCap(State.FPSCap)
+            end
+        end)
+    end
+    trackConn(UserInputService.WindowFocused:Connect(reapplyFpsSoon))
+    trackConn(UserInputService.WindowFocusReleased:Connect(reapplyFpsSoon))
+    trackConn(UserInputService.InputEnded:Connect(function(inp)
+        local t = inp.UserInputType
+        if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.MouseButton2 or t == Enum.UserInputType.Touch or t == Enum.UserInputType.Keyboard then
+            reapplyFpsSoon()
+        end
+    end))
+    pcall(function()
+        trackConn(GuiService.MenuOpened:Connect(reapplyFpsSoon))
+        trackConn(GuiService.MenuClosed:Connect(reapplyFpsSoon))
+    end)
+end
 
 
