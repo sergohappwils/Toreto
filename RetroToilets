@@ -3181,7 +3181,12 @@ end
 
 function F.StartUIRefreshLoop()
     F.SpawnLoop(function()
+        local lastFpsKeep = 0
         while Controller.Running do
+            if (os.clock() - lastFpsKeep) >= 0.5 then
+                lastFpsKeep = os.clock()
+                F.ApplyFpsCap(State.FPSCap)
+            end
             local md = S.ReplicatedStorage:FindFirstChild("MatchData")
             local mapId = (md and md:FindFirstChild("MapId") and tostring(md.MapId.Value)) or "Lobby"
             local wave, mTime = F.GetMatchWaveAndTime()
@@ -3245,6 +3250,34 @@ State.FileListDirty = true
 State.StepsDirty = true
 F.StartAutomationLoops()
 F.StartUIRefreshLoop()
+
+do
+    local function reapplyFpsSoon()
+        if not Controller.Running then return end
+        local now = os.clock()
+        if (now - (State.LastFpsReapplyAt or 0)) < 0.15 then return end
+        State.LastFpsReapplyAt = now
+        F.ApplyFpsCap(State.FPSCap)
+        task.delay(0.08, function()
+            if Controller.Running then
+                F.ApplyFpsCap(State.FPSCap)
+            end
+        end)
+    end
+    F.TrackConn(S.UserInputService.WindowFocused:Connect(reapplyFpsSoon))
+    F.TrackConn(S.UserInputService.WindowFocusReleased:Connect(reapplyFpsSoon))
+    F.TrackConn(S.UserInputService.InputEnded:Connect(function(inp)
+        local t = inp.UserInputType
+        if t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.MouseButton2 or t == Enum.UserInputType.Touch or t == Enum.UserInputType.Keyboard then
+            reapplyFpsSoon()
+        end
+    end))
+    pcall(function()
+        local gs = game:GetService("GuiService")
+        F.TrackConn(gs.MenuOpened:Connect(reapplyFpsSoon))
+        F.TrackConn(gs.MenuClosed:Connect(reapplyFpsSoon))
+    end)
+end
 
 do
     local isLobby = S.ReplicatedStorage:FindFirstChild("IsLobby")
